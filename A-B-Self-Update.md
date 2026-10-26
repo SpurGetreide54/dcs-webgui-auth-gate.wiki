@@ -19,7 +19,7 @@ A 60-second cooldown follows every trigger. It stops a double-click,
 or a page reload, from starting a second update on top of one still
 running.
 
-See [Architecture](Architecture.md#ab-self-update) for why the
+See [Architecture](Architecture#ab-self-update) for why the
 active-slot pointer is a flat file, not a database row.<br>See
 `src/updateCheck.js`'s own top comment for the full design, including
 the Ed25519 signature check.
@@ -55,7 +55,7 @@ steps.
    ```
    Each value must point outside either A/B slot's own directory. A
    value left at its slot-relative default breaks differently per
-   variable. See [FAQ](FAQ.md) for `ACTIVE_SLOT_PATH` specifically.
+   variable. See [FAQ](FAQ) for `ACTIVE_SLOT_PATH` specifically.
 
    `AUTH_GATE_LOG_PATH` must also match the hardcoded `LOG_FILE` in
    `scripts/systemd/dcs-webgui-auth-gate-rollback.service` exactly.
@@ -73,7 +73,7 @@ steps.
    echo -n a | sudo tee active-slot
    sudo chown dcs-webgui-auth-gate:dcs-webgui-auth-gate active-slot
    ```
-   The last `chown` matters. See [FAQ](FAQ.md) for what happens if
+   The last `chown` matters. See [FAQ](FAQ) for what happens if
    you skip it.
 
 3. Copy `launcher.js` to the top level. It is not part of either

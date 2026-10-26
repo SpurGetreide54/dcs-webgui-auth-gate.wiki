@@ -1,8 +1,8 @@
 # Installation
 
-For what each process does, see [Architecture](Architecture.md). For
-where each process runs, see [Deployment Topology](Deployment-Topology.md)
-first. "VM" and "physical host" below refer to that topology.
+For what each process does, see [Architecture](Architecture).<br>For
+where each process runs, see [Deployment Topology](Deployment-Topology)
+first.<br>"VM" and "physical host" below refer to that topology.
 
 Use a release build for both processes. Building from source is a
 maintainer concern, not a normal install step.
@@ -15,15 +15,15 @@ maintainer concern, not a normal install step.
    step.
 2. Unpack it on the VM.
 3. Copy `.env.example` to `.env` and fill it in. See
-   [Configuration](Configuration.md).
+   [Configuration](Configuration).
 4. Set `COOKIE_SECURE=true`. It needs real HTTPS, from a reverse
-   proxy in front. See [Deployment Topology](Deployment-Topology.md).
+   proxy in front. See [Deployment Topology](Deployment-Topology).
 5. On the reverse proxy, add a second server block for
    `WEBGUI_CONTROL_PORT` (default 8088), with its own TLS passthrough.
    The browser dials this port directly. See
-   [Architecture](Architecture.md) for why.
+   [Architecture](Architecture) for why.
 6. Start it. The next step sets it up as a supervised service. See
-   [A/B Self-Update](A-B-Self-Update.md).
+   [A/B Self-Update](A-B-Self-Update).
 
 ## mission-agent
 
@@ -49,9 +49,8 @@ maintainer concern, not a normal install step.
 
 ### Windows Firewall
 
-`current` is a directory junction, a symlink-style path. Windows
-Firewall does not match a program-path rule against a symlink path.
-Point each rule at the real resolved target instead. Keep two rules,
+`current` is a directory junction, a symlink-style path.<br>Windows
+Firewall does not match a program-path rule against a symlink path.<br>Point each rule at the real resolved target instead. Keep two rules,
 one per A/B slot, both always present:
 
 ```
@@ -60,7 +59,7 @@ releases\b\agent.exe
 ```
 
 Whichever slot `current` points at next, a matching rule is already
-there. A single port rule
+there.<br>A single port rule
 (`New-NetFirewallRule -Protocol TCP -LocalPort <AgentPort>`) avoids
 this entirely, at the cost of not scoping the hole to this one
 program.
@@ -73,9 +72,9 @@ program.
 | `instance_name` (set per server in `/admin/servers`) | Must match the real DCS instance folder name under `Saved Games` on the physical host. |
 | `dcs_install_path` (optional, set per server) | Only needed to offer that server as a source on `/admin/servers/webgui-sync`. |
 
-See [Configuration](Configuration.md) for every environment variable.
+See [Configuration](Configuration) for every environment variable.
 
 ## Next step
 
 New deployments also need the one-time A/B self-update setup. See
-[A/B Self-Update](A-B-Self-Update.md).
+[A/B Self-Update](A-B-Self-Update).

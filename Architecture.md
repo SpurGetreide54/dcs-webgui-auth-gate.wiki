@@ -5,7 +5,7 @@
 **`src/server.js`**, the auth-gate.<br>Runs on the control-panel VM.
 Serves the login pages, the admin pages, and the real DCS webgui as a
 static bundle.<br>Also runs a second listener in the same process: the
-control-port proxy.<br>See [Deployment Topology](Deployment-Topology.md)
+control-port proxy.<br>See [Deployment Topology](Deployment-Topology)
 for where this VM actually sits.
 
 **`src/agent.js`**, the mission-agent.<br>Runs on the physical host next
@@ -62,7 +62,7 @@ the new version into the idle slot, then flips a pointer to it.
 The active-slot pointer lives in a plain file, not the database.<br>`launcher.js`, the small bootstrap that reads this pointer and starts
 the right slot, depends on nothing beyond Node itself.<br>Giving it a
 database dependency would break that rule.<br>See
-[A/B Self-Update](A-B-Self-Update.md) for the full update flow.
+[A/B Self-Update](A-B-Self-Update) for the full update flow.
 
 ## State split: database vs flat files
 
@@ -76,4 +76,4 @@ itself, so they live outside the database too:
 - the shared `webgui-static/` path
 
 Each of these lives at the top level, outside either slot's own
-directory, set once in `.env`.<br>See [Configuration](Configuration.md).
+directory, set once in `.env`.<br>See [Configuration](Configuration).

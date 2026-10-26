@@ -22,18 +22,18 @@ Dynamics.<br>A deployer supplies their own legitimate copy.
 
 ## Pages
 
-- [Architecture](Architecture.md): how the two processes fit
+- [Architecture](Architecture): how the two processes fit
   together, and why.
-- [Deployment Topology](Deployment-Topology.md): the intended setup.
-- [Installation](Installation.md): deploy this to production.
-- [Configuration](Configuration.md): every environment variable.
-- [Roles and Permissions](Roles-and-Permissions.md): what an admin
+- [Deployment Topology](Deployment-Topology): the intended setup.
+- [Installation](Installation): deploy this to production.
+- [Configuration](Configuration): every environment variable.
+- [Roles and Permissions](Roles-and-Permissions): what an admin
   can and cannot do.
-- [A/B Self-Update](A-B-Self-Update.md): how updates apply themselves.
-- [Testing](Testing.md): run the test suite.
-- [Troubleshooting](Troubleshooting.md): fix a specific symptom.
-- [FAQ](FAQ.md): why the app works the way it does.
-- [Glossary](Glossary.md): every term, defined once.
+- [A/B Self-Update](A-B-Self-Update): how updates apply themselves.
+- [Testing](Testing): run the test suite.
+- [Troubleshooting](Troubleshooting): fix a specific symptom.
+- [FAQ](FAQ): why the app works the way it does.
+- [Glossary](Glossary): every term, defined once.
 
 ## License
 
