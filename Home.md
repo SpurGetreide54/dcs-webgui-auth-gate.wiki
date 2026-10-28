@@ -33,6 +33,7 @@ Dynamics.<br>A deployer supplies their own legitimate copy.
 - [Testing](Testing): run the test suite.
 - [Troubleshooting](Troubleshooting): fix a specific symptom.
 - [FAQ](FAQ): why the app works the way it does.
+- [Why](Why): the reasoning behind specific coding decisions.
 - [Glossary](Glossary): every term, defined once.
 
 ## License

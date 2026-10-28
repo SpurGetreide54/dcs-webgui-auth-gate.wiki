@@ -10,4 +10,5 @@
 - [Testing](Testing)
 - [Troubleshooting](Troubleshooting)
 - [FAQ](FAQ)
+- [Why](Why)
 - [Glossary](Glossary)
