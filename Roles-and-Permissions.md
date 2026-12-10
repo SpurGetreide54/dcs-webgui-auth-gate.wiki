@@ -6,7 +6,7 @@ An account with `can_manage_accounts`. A site admin:
 
 - creates, edits, and deletes other admin accounts
 - grants or revokes server access and mission permissions
-- reaches `/admin/update` and `/admin/settings`
+- reaches `/admin/update`, `/admin/diag`, and `/admin/settings`
 
 The app always keeps at least one site admin. Deleting the last one
 is blocked.
@@ -25,10 +25,15 @@ Four separate grants, per admin, per server:
 | `view` | Reaching that server's missions page at all. |
 | `upload` | Uploading a `.miz` file. |
 | `download` | Downloading one or more missions. |
-| `delete` | Moving a mission to trash. See [FAQ](FAQ) for why this never actually deletes a file. |
+| `delete` | Moving a mission to trash, and restoring one back out of it. See [FAQ](FAQ) for why this never actually deletes a file. |
 
 An admin with `upload` but not `view` still cannot reach the missions
 page.<br>Grant `view` alongside any of the other three.
+
+Uploading a `.miz` whose name already exists never overwrites it: the
+new upload is saved alongside the existing mission under a `(1)`,
+`(2)`, ... suffix instead, file-manager style. `upload` alone can
+never remove or replace a mission; only `delete` can.
 
 ## Where this is managed
 

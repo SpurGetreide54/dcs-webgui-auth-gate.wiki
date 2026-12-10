@@ -7,6 +7,7 @@
 - [Configuration](Configuration)
 - [Roles and Permissions](Roles-and-Permissions)
 - [A/B Self-Update](A-B-Self-Update)
+- [Upgrading](Upgrading)
 - [Testing](Testing)
 - [Troubleshooting](Troubleshooting)
 - [FAQ](FAQ)

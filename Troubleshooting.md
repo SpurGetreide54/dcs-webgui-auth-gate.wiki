@@ -6,14 +6,17 @@ Each entry states a symptom, then the fix.
 
 `webgui-static/` is empty. Populate it.<br>Copy a real DCS webgui bundle
 in by hand, or run `/admin/servers/webgui-sync`.<br>See
-[Installation](Installation).
+[Installation](Installation). `/admin/diag` flags this before an
+admin has to hit the 503 to find out.
 
 ## The mission-agent rejects every request
 
 `MISSION_AGENT_TOKEN` does not match on both sides.<br>In production,
 read `agent-token.txt` in the agent's install directory for the real
 value. Compare it against the auth-gate's own env value.<br>In local
-development, check both env values directly.
+development, check both env values directly. `/admin/diag` flags an
+unreachable or misconfigured agent before a feature that depends on
+it fails with a generic error.
 
 ## Need to rotate or recover the mission-agent token
 
@@ -46,6 +49,12 @@ independently.<br>A fix to one does not cover the other.
 
 `webgui-sync` assumes a DCS install's WebGUI files sit directly under
 `<install path>\WebGUI`.
+
+## `webgui-sync` fails because the bundle holds a link
+
+The named file under `<install path>\WebGUI` is a symbolic link, a hard
+link or a junction. The gate does not accept links in a bundle.<br>Put
+a real copy of the file or folder in its place, then sync again.
 
 ## The update sidebar icon never appears, even after a real release
 
@@ -82,3 +91,37 @@ It should **not** fire after an update that completed and restarted
 cleanly.<br>If it does, the exit-on-success fix is not live yet.<br>See
 [FAQ](FAQ).<br>See [A/B Self-Update](A-B-Self-Update) if the
 rollback unit was never installed.
+
+## The gate went back to the previous version after several restarts
+
+A fourth start within 120 seconds counts as a failing version, also
+when you restart by hand.<br>To restart repeatedly, for example while
+you change `.env`, clear the count first:
+
+```
+sudo systemctl reset-failed dcs-webgui-auth-gate
+sudo systemctl restart dcs-webgui-auth-gate
+```
+
+If it already switched back, write the other letter into `active-slot`,
+see [If the new version does not start](Upgrading#if-the-new-version-does-not-start).
+
+## Updates keep restarting into the same slot, or the agent and gate end up on different versions
+
+`AUTH_GATE_STATE_DIR` (or the older `ACTIVE_SLOT_PATH`) is not
+set.<br>Without it, the gate resolves the active-slot file to a path
+inside the current release slot, while `launcher.js` resolves it to
+a different path under the install root, so a successful update
+flips the slot the gate wrote to, not the one the launcher
+reads.<br>Set `AUTH_GATE_STATE_DIR` in `.env`, see
+[Configuration](Configuration#auth-gate-srcserverjs). The sidebar
+diagnostics panel also flags this before you ever click "Update now".
+
+## A diagnostics check failed on its last run
+
+One of the periodic checks behind `/admin/diag` (mission-agent,
+rollback-log scan, or webgui-static) threw instead of completing, most
+often an unreadable file or a permissions problem.<br>The server's own
+log has a line starting "Diagnostics: " that ends with the exact
+error. The issue clears itself once that check succeeds again; it does
+not need dismissing by hand.

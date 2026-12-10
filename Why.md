@@ -12,7 +12,33 @@ It is not a session: the sessions table requires a logged-in
 unsigned because everything it ever carries (a validation error, an
 invite URL) is something the same browser's own user is about to see
 again anyway, so there's nothing sensitive in that user tampering with
-their own cookie before their own next page load.
+their own cookie before their own next page load.<br>That assumption
+doesn't quite cover `inviteUrl`: unlike `error`/`notice`, which are
+only ever displayed as text, it becomes a real `<a href>`, and the
+cookie's own origin isn't guaranteed to be the same browser's own
+tampering (a sibling subdomain could set it too). `readFlash()` in
+`src/flash.js` only lets it through when it starts with `http://` or
+`https://`, closing that gap without needing to sign the cookie.<br>
+`setFlash` also sets `secure: COOKIE_SECURE`, matching
+`setSessionCookie`'s own flag, since the cookie can carry that same
+live invite URL: a plain-http request in the 10 second window it
+lives for would otherwise send a bearer credential in cleartext.
+
+## Why does the flash cookie cap error and notice length?
+
+Browsers drop a cookie outright once it's over about 4KB, with no
+error and no signal to the app that it happened, so an unbounded
+`error`/`notice` string (an agent's full response body, a raw
+`err.message`) could silently erase the whole flash payload instead
+of just being long.<br>`setFlash` truncates both fields to 500
+characters plus an ellipsis, comfortably under that limit even with
+multibyte text, and logs the full original to `console.error` first
+so it still reaches the `/admin/logs` page. 500 was checked against
+the longest legitimate message in the app, the server-created notice
+in `src/server.js`, which stays well under the cap for any real
+server/instance name.<br>`inviteUrl` is left uncapped: it's a fixed-shape
+URL the app builds itself, never free text from an error, so it has
+no unbounded-length path to guard against.
 
 ## Why is the active slot pointer a flat file?
 
@@ -45,7 +71,10 @@ just because something keeps polling it.<br>Hitting that ceiling just
 means the next page load mints a fresh one, same as any other page
 load already does.<br>This doesn't weaken what the token protects
 either way: `serverProxy.js` re-checks live database access on every
-single proxied request, independent of token freshness.
+single proxied request, independent of token freshness, and also
+re-checks that the session which minted the token is still live
+(not logged out, not expired), so logout and password change evict
+the control channel too, not just the session cookie itself.
 
 ## Why is there only one shared control port?
 
@@ -56,6 +85,44 @@ never from anything the client supplies directly, which is what stops
 "just try a different port" from reaching a server without a grant
 for it.
 
+## Why do the agent's own /status and /ensure-port routes live under /admin?
+
+They used to live at `/webgui/:instanceName/status` and
+`/webgui/:instanceName/ensure-port`, inside the same prefix the relay's
+own `pathRewrite` forwards arbitrary client-supplied sub-paths
+into.<br>Express matches routes in registration order, so those two
+routes, registered before the `/webgui/:instanceName` proxy mount,
+shadowed it: any admin with a bare "access" grant on the server (not
+just a site admin) could reach them directly, flipping a
+`webgui_port` the real `/admin/servers/webgui-ports` flow is meant to
+gate.<br>Moving them to `/admin/webgui/:instanceName/...`, entirely
+outside the `/webgui/:instanceName/*` namespace, is the root-cause
+fix: nothing a token holder appends after the instance name under
+`/webgui/...` can ever reach them again, and no future internal route
+needs its own case carved out of the proxy's own exclusion list.<br>No
+dual-route compatibility shim exists for the rename: during the one
+release that ships it, if the gate updates before the agent commits
+its own self-update (or vice versa), `/admin/servers/webgui-ports`
+502s/404s until both sides are current, documented in that release's
+changelog -- admin-only tooling, not a live/security path, so it
+self-heals once the lagging side updates.
+
+## Why doesn't the control-port proxy handle websocket upgrades?
+
+The real DCS webgui doesn't use WebSockets at all (confirmed by
+grepping the synced `webgui-static/js/app.js`, zero matches for
+`WebSocket`/`socket`/`ws://`/`wss://`).<br>The old `ws: true` option
+plus `httpServer.on("upgrade", proxyMiddleware.upgrade)` wiring, on
+both the gate and the agent, let an unauthenticated raw upgrade
+request reach `http-proxy-middleware`'s own `error` handler with a
+bare `Socket` standing in for `res`, and that handler's
+`res.writeHead(...)` call then threw, crashing the whole
+process.<br>Since nothing needs upgrades, the fix removes the
+capability instead of authenticating it: with no `upgrade` listener
+registered at all, Node treats the request as an ordinary one and
+routes it through the normal request path, same as any other request
+to that URL.
+
 ## Why is it safe to reflect the request origin?
 
 The control token rides in a custom header, so a cross-origin
@@ -65,6 +132,18 @@ request's own origin (never a wildcard) is safe to pair with
 entirely on the opaque token, not on any browser-ambient credential a
 third-party origin could piggyback on.
 
+## Why does the control-port proxy strip Cookie/Origin before relaying?
+
+`http-proxy-middleware` forwards every incoming header except the
+ones a `proxyReq` hook explicitly overwrites, so the browser's own
+`X-Auth-Gate-Token`, session cookie, and origin all rode along
+unchanged on both the gate-to-agent and agent-to-DCS hops by
+default.<br>Both hops are server-to-server once past this app's own
+checks, so none of those headers do anything useful on the other
+end, and forwarding them widens what a compromised agent or DCS
+process could see.<br>Each hop's `proxyReq` hook now calls
+`removeHeader` on all three before the request leaves.
+
 ## Why does the log path default to a path under local-only?
 
 Something created fresh on every run shouldn't need its own
@@ -73,6 +152,23 @@ default.<br>That default only fits a plain single-checkout local dev
 setup, so production overrides it with `AUTH_GATE_LOG_PATH` in `.env`,
 set once during the A/B migration alongside `ACTIVE_SLOT_PATH` and
 `WEBGUI_STATIC_PATH`.
+
+## Why does AUTH_GATE_STATE_DIR not replace the older vars?
+
+`WEBGUI_STATIC_PATH`, `ACTIVE_SLOT_PATH`, `AUTH_GATE_LOG_PATH`, and
+`SQLITE_PATH` were four independent values a production `.env` had to
+get right, each pointing outside either A/B slot.<br>`AUTH_GATE_STATE_DIR`
+replaces that with one directory, deriving the other four as fixed
+sub-paths (`<dir>/webgui-static`, `<dir>/active-slot`,
+`<dir>/auth-gate.log`, `<dir>/auth-gate.sqlite`).
+
+Renaming the old vars outright would break every existing deployment's
+`.env` on upgrade with no warning. Instead, `src/stateDir.js` lets any
+old var still set win over `AUTH_GATE_STATE_DIR` for that one path, and
+the server logs a deprecation warning at startup (listing exactly
+which old vars are still in play) without refusing to start. A future
+version can drop the old vars once deployments have had time to
+migrate.
 
 ## Why is each log line a single JSON object?
 
@@ -92,6 +188,56 @@ rate-limit window, where same-day comparisons depend on the mismatched
 `T`/space byte.<br>Keeping every timestamp in SQLite's own format
 sidesteps the mismatch entirely.
 
+## Why is verifyPassword async but hashPassword isn't?
+
+A bcrypt compare at this app's cost factor takes around 260ms, measured
+directly with the project's own `bcryptjs` dependency.<br>Run
+synchronously, that blocks the whole event loop solid for 260ms on
+every login attempt, including the 2-second control-panel polling
+every open server panel relies on.<br>`bcryptjs`'s own async `compare`
+yields the event loop between internal rounds instead, so `/login` and
+`/change-password`'s current-password check both call it with
+`await`.<br>`hashPassword` stays synchronous: every call site
+(`/setup`, invite-accept, a new password on `/change-password`,
+account creation) is a rare, admin-triggered write, not part of the
+threat model the event-loop stall is about, and converting it too
+would force two more handlers to become `async` for no benefit.
+
+The same `await auth.verifyPassword(...)` call in `/login` also closes
+a timing side channel: skipping the compare entirely for an unknown
+username let it return in a couple of milliseconds, while a known
+username paid the full ~260ms, letting anyone enumerate valid
+usernames by timing alone (measured directly: known-username median
+264ms vs. unknown-username median 2.3ms).<br>`DUMMY_PASSWORD_HASH`, a
+hash of no real password computed once at module load, is compared
+via that same call whenever the submitted username doesn't match a
+real admin, so both paths always pay for one real bcrypt compare.
+
+## Why does validateNewPassword reject passwords over 72 bytes?
+
+`bcryptjs` 2.x silently truncates its input to 72 bytes: anything past
+that point is ignored both when hashing and when comparing, so an
+admin who sets a 100-character passphrase could later log in with any
+string sharing just the first 72 bytes, with no visible symptom at
+either step.<br>Multibyte characters reach that limit sooner than the
+character count suggests, hence the byte count
+(`Buffer.byteLength(password, "utf8")`), not `.length`.
+
+Rejecting over the limit was chosen over pre-hashing the password (for
+example with SHA-256) before bcrypt, which would remove the limit
+entirely: this project already has a live deployment with real stored
+admin password hashes, and pre-hashing changes every hash's input
+going forward, needing a hash-version marker and a re-hash-on-login
+upgrade path for every account created before that shipped. That's
+real migration work, filed separately
+(`local-only/todo/pre-hash-passwords-before-bcrypt.md`) rather than
+bundled into this fix.
+
+The form fields show a plain hint instead of a `maxlength` attribute:
+HTML's `maxlength` counts UTF-16 code units, not bytes, so it can't
+express this limit accurately. The real enforcement stays server-side
+in `validateNewPassword`, same as the minimum length already is.
+
 ## Why does requireAuth check Sec-Fetch-Dest?
 
 `Sec-Fetch-Dest` is set by the browser itself, `app.js` can't override
@@ -99,6 +245,28 @@ it, so it reliably tells apart a real page load from the SPA's own
 `fetch()` calls, both of which hit `/s/<slug>/...` paths.<br>A missing
 header (curl, very old browsers) defaults to `"document"`, so a human
 hitting the URL directly sees the login page, not raw JSON.
+
+## Why does getSessionAdmin report a cookie-refresh flag?
+
+`sessions.expires_at` already slides on every authenticated request,
+but the browser's own `dcs_session` cookie (a fixed 12h `maxAge`) was
+only ever set at login, setup, or invite redemption, so it expired at
+hour 12 regardless of activity, contradicting `SESSION_TTL_SECONDS`'s
+own "12h sliding idle timeout" comment.<br>Reissuing the cookie on
+every single request would work too, but adds a `Set-Cookie` header
+to every response for no reason; comparing `expires_at` against the
+same threshold the DB row already uses means the cookie only gets
+reissued once an hour of real idle time has actually passed, same
+cadence as `src/controlTokens.js`'s own slide.<br>`requireAuth` takes
+`onCookieRefreshNeeded` as a parameter, rather than importing
+`setSessionCookie` directly, because that function (and the `secure`
+cookie flag it needs) lives in `server.js`, not `auth.js`.<br>The
+`sessions.expires_at` DB write piggybacks on the same flag now,
+instead of running on every authenticated request: once a request
+already falls inside the cookie-refresh window, sliding the DB row
+in step costs nothing extra, and outside that window there's nothing
+for the write to accomplish that the next in-window request won't
+also do.
 
 ## Why does getAccessibleServers select server_id explicitly?
 
@@ -109,6 +277,18 @@ would get `undefined` and never match.<br>Left unfixed, the accounts
 page rendered every checkbox as unchecked, regardless of the real
 grant.
 
+## Why does My account filter to accessible servers instead of getAllServers?
+
+`loadAccountsPageData` used to pass every server system-wide into
+`myAccountPage` for a non-site-admin, same as the site-admin
+roster.<br>That page renders one column per server with every
+permission box, ticked or not, so a restricted admin saw (and could
+tell the name of) servers they have no grant on at all, the one page
+inconsistent with the dashboard's own filtering.<br>`getAccessibleServers`
+already returns the full server row joined with this admin's own
+grants, so it now doubles as both `own.access` and the server list
+itself; no second query needed.
+
 ## Why are there two ways to set an admin's permissions?
 
 `setAccess` replaces a row's whole permission set at once, used only
@@ -118,6 +298,33 @@ explicitly cleared, not left alone.<br>`setPermission` toggles exactly
 one cell instead, for the matrix popup's per-cell click, and never
 touches the other columns.<br>`invites.js`'s `setInvitePermission`
 mirrors `setPermission` for the same popup on a pending invite.
+
+## Why does any-mission exist alongside view?
+
+The permissions matrix lets a site admin grant `upload` (or
+`download`, or `delete`) alone, with no `view`, but `GET
+/s/:slug/missions` used to gate on `view` specifically, leaving an
+upload-only admin with no way to reach the one page the upload form
+lives on: a grantable permission that couldn't be used.<br>The
+mission list itself had the same narrower gate (`access.canView`
+alone, in both `missionsPage` and the agent fetch in
+`renderMissionsPage`), which would have left a download-or-delete-only
+admin on a page with nothing to select from, so both now check
+`canView || canDownload || canDelete`, since the list is also how such
+an admin picks what to act on, not just how a view-only admin reads
+it.<br>`upload`'s own form stays gated on `canUpload` alone; it needs
+no list.
+
+## Why is instance_name backed by a unique index instead of a column constraint?
+
+sqlite has no `ALTER TABLE ... ADD CONSTRAINT`, so a `UNIQUE` added to
+an existing column (the way `slug` already had it from the table's
+first version) isn't possible once the column already
+exists.<br>A `CREATE UNIQUE INDEX` does the same job and can be added
+later, guarded the same way every other migration here is: if any
+duplicate `instance_name` already exists, the index is skipped (with a
+`console.warn` naming the duplicates) rather than failing boot, and
+picked up automatically on the next restart once they're renamed.
 
 ## Why does the permission migration backfill from can_upload_missions?
 
@@ -135,7 +342,69 @@ re-grants view.
 `update_state` didn't originally track this.<br>It's needed for the
 cooldown guard against double-triggering `applyUpdate()`, confirmed in
 production: a double-click once fired two full update cycles 24
-seconds apart.
+seconds apart.<br>That db cooldown's own window is a fixed 60 seconds,
+shorter than `applyUpdate()` can genuinely run (download, extract,
+`npm install`, two agent relay calls of up to 60 seconds each), so a
+second click after the window lifts but while the first run is still
+going needs its own guard: an in-process `updateInFlight` flag,
+`src/updateCheck.js`'s `isUpdateInFlight()`, set for as long as this
+process's own `applyUpdate()` call is actually running. Both guards
+stay: the db cooldown survives a restart, so a crash mid-update still
+blocks a retry for the rest of its 60 seconds; the in-process flag
+covers whatever that fixed window doesn't.
+
+## Why does update_state track last_succeeded_at separately from last_checked_at?
+
+A check that fails every hour must still update `last_checked_at`
+every time it runs, or `/admin/update`'s "Last checked" label and the
+failure's own log line would be the only trace that anything happened
+at all. But the "update check keeps failing" diagnostic
+(`isUpdateCheckStale()`) needs to know the last genuine success, not
+the last attempt — reading `last_checked_at` for that would mean a
+check that always fails but always updates that timestamp can never
+be detected as stale, defeating the diagnostic entirely.
+`last_succeeded_at` is set only on `checkForUpdate()`'s success path
+(an update found, or confirmed already current — anything that didn't
+throw), never from its catch branch.
+
+## Why does diagnostics mirror updateCheck.js's own shape?
+
+`src/diagnostics.js` (`/admin/diag`) needed the exact same shape
+`updateCheck.js` already has: an immediate first run, then
+`setInterval(...).unref()` so it never keeps the process alive on its
+own, swallowing each cycle's own errors into `console.warn`, and
+always recording the attempt into a single-row table either way
+(`diagnostics_state`, same `id = 1` convention as `update_state`).
+Rather than invent a second pattern for the same problem, it reuses
+the proven one.
+
+This did introduce one coupling the other direction: a successful
+`applyUpdate()` is also the signal that clears a previously-detected
+rollback (a fresh update with no new rollback is the "resolved"
+signal). `updateCheck.js` requires `diagnostics.js` for that, but only
+inside `applyUpdate()` itself, not at module load time, so the two
+files never form an actual circular require.
+
+`clearRollback()` marks the rollback resolved rather than erasing
+`rollback_detected_at` outright. Erasing it would make a follow-up
+check think no rollback had ever happened, when what actually
+happened is the update succeeded and the rollback is now stale.
+Marking it dismissed reuses the same field an admin's own manual
+dismiss already writes, keeping the history intact through the one
+state transition the diagnostics table already has.
+
+## Why does a failed diagnostics check get its own issue row?
+
+`runDiagnosticsCheck` used to persist all three checks' results in
+one `updateDiagnosticsState` call inside one outer `try`, so one check
+throwing (an unreadable log, a permissions error on `WEBGUI_STATIC_PATH`)
+discarded the other checks' fresh results too, leaving every field at
+whatever it was on the last successful run with no sign anything had
+failed.<br>Each check now runs in its own `try`, so only the checks
+that actually ran this cycle update their own field; a throwing
+check's name goes into `failed_checks` (recomputed fresh each run, not
+accumulated) instead, surfacing as its own issue row on `/admin/diag`
+until it stops throwing.
 
 ## Why is signed_updates.json the trust root instead of GitHub itself?
 
@@ -146,12 +415,41 @@ public key ships with the app.<br>A compromised GitHub account or a
 MITM'd download can serve bytes, but can't produce a manifest this
 code will accept without that private key.
 
+## Why does sign-updates.js not require updateCheck.js?
+
+`updateCheck.js` requires `./db`, which opens and migrates the SQLite
+file and loads the native `better-sqlite3` module as a side
+effect.<br>`sign-updates.js` runs on the releaser's own machine, not a
+deployed instance, and only ever needed one constant,
+`GITHUB_REPO`.<br>Requiring `updateCheck.js` just for that left a
+stray database file behind on every release run, and failed outright
+if the native module wasn't built there.<br>`updateConstants.js`
+holds `GITHUB_REPO` with no further requires of its own, so
+`sign-updates.js` can read it without booting anything.
+
 ## Why is fetchVerifiedManifest always re-fetched instead of cached?
 
 Callers never see an unsigned or tampered manifest this way.<br>It's
 re-fetched fresh every time `checkForUpdate` and `applyUpdate` both
 call it, never trusted from a cache.<br>The database's own cached
 fields exist for display only, never as something to act on.
+
+## Why does fetchLatestVersionRelease list releases instead of calling releases/latest?
+
+`GET /repos/<repo>/releases/latest` returns whichever non-draft,
+non-prerelease release was created most recently.<br>The key-state
+release (see "Why is key-state/rotation a separate signed record?"
+below) lives on the same repo under its own tag, reuploaded in place
+on every rotation, and nothing marks it as a pre-release.<br>If it's
+created after the newest version release, `releases/latest` resolves
+to it instead, and every update check fails with "no
+signed_updates.json asset" until the next version release.
+
+Listing `GET /repos/<repo>/releases` (newest-created-first) and
+filtering out the key-state tag, drafts and pre-releases finds the
+right release regardless of publish order, without depending on a
+maintainer remembering to mark the key-state release as a
+pre-release.
 
 ## Why does checkForUpdate re-throw its own errors?
 
@@ -162,6 +460,77 @@ was attempted, but is re-thrown rather than swallowed: an admin who
 just clicked "check now" needs to know the check itself failed, not
 see a false "you're up to date."<br>`startHourlyCheck()`'s own silent
 background-poll behavior comes from catching it there instead.
+
+## Why does checkForUpdate reject a lower or equal version?
+
+The signature on `signed_updates.json` proves the release was signed
+with the real key, not that it's the newest one.<br>Any older,
+validly-signed manifest could still be offered as GitHub's "latest"
+(a compromised GitHub account replacing the release asset, or a stale
+cache), and this app would install it as a downgrade, rolling every
+site back to a build with a known bug.<br>`isVersionGreater` parses
+each version's `X.Y.Z` numeric triple and, on a tied triple, a
+hand-written SemVer prerelease comparison (no `semver` dependency
+needed) so a pre-release install can still take the final release of
+the same triple -- `1.5.0-alpha` to `1.5.0-beta` to plain `1.5.0` --
+and only treats a strictly greater manifest version as an
+update.<br>`checkForUpdate`'s own check
+only guards what gets cached into `update_state` for display;
+`applyUpdate()` re-runs the identical check itself, right after
+fetching its own verified manifest, so the guard holds no matter how
+an install gets triggered, not only through a prior `checkForUpdate`
+call.<br>No deliberate-rollback path exists through this channel: the
+automatic, local, crash-triggered rollback unit already covers a bad
+release's real failure mode without touching GitHub at all.
+
+## Why does the agent also check the offered version at /self-update/stage?
+
+`/self-update/stage`'s own signature and sha256 checks only prove the
+bytes match a validly signed manifest, not that the manifest is the
+newest one, and the gate's own downgrade guard (above) only protects
+a caller going through the gate's own `checkForUpdate`/`applyUpdate`
+path, not one calling `stage` directly with an old but still validly
+signed manifest replayed from a past release.<br>The agent therefore
+runs the same `isVersionGreater` check itself, against its own
+running version (`AGENT_VERSION`, baked in at build time by
+`scripts/build-agent-exe.sh`'s esbuild `--define`), before staging
+the bytes.<br>`src/versionCompare.js` exists precisely so this pure,
+side-effect-free check is written once and required by both sides,
+the same shape `src/keyRotationVerify.js` later followed for the
+key-rotation trust check.<br>No rollback flag exists to bypass this
+either: the A/B slot
+flip is the sole sanctioned way back to an older build, matching the
+gate's own downgrade guard, which has no override either.<br>The
+rejection itself answers with 409, not 400; see "Why does staging an
+already-current version return 409 instead of 400?" below for why.
+
+## Why does the agent's self-update upload limit have its own fixed constant?
+
+`MAX_MISSION_BYTES` caps `.miz` uploads, a value an admin may tune
+down well below a staged `agent.exe`'s own size (currently ~91.7 MB on
+`agent-1.5.0-alpha.exe`).<br>Reusing it for `/self-update/stage` would
+make every self-update fail with an unrelated-looking 413 once an
+admin lowered that cap, so staging instead uses its own fixed
+`MAX_SELF_UPDATE_BYTES` (150 MB), independent of mission size and not
+exposed as an env var since it isn't something an admin needs to
+tune.<br>Revisit the fixed ceiling only if the exe's own size
+approaches it.
+
+## Why does staging an already-current version return 409 instead of 400?
+
+`applyUpdate()` commits the agent's new build (via `relayAgentUpdate`)
+before flipping the gate's own active-slot file.<br>If anything
+between those two steps throws, the agent is already on the new
+version but the gate hasn't flipped yet, so a retry re-stages the same
+manifest and hits the version check above -- which, from the agent's
+own already-current perspective, isn't a caller mistake the way a bad
+signature or a wrong sha256 is.<br>409 (Conflict) lets
+`relayAgentUpdate` tell the two cases apart: on 409 it logs and
+returns early, skipping `/self-update/commit` too (the already-
+committed agent has nothing staged in the slot a retried commit would
+look at), so `applyUpdate` reaches the gate's own slot flip instead of
+aborting again on an update that, as far as the agent is concerned,
+already happened.
 
 ## Why is the agent relay timeout only 60 seconds?
 
@@ -174,7 +543,33 @@ control-panel VM and the DCS host (see
 internet, so even the agent's ~96MB build should move in single-digit
 seconds.<br>Anything still running after a minute already means
 something's broken, not just slow, and failing fast beats an admin
-waiting minutes to find that out.
+waiting minutes to find that out. This same reasoning, not just the
+relay's own call, is why `agentClient.js` applies it as every agent
+call's default timeout, not only this one's.
+
+## Why does getDownloadTimeoutMs read its env var fresh on every call?
+
+A module-level constant computed once at load time can't be changed
+after `updateCheck.js` is first required, which every test file in
+the same process does exactly once.<br>Reading `process.env.UPDATE_DOWNLOAD_TIMEOUT_MS`
+fresh inside the function instead means a test exercising a stalled
+download can set the env var to a few milliseconds just for that one
+call, without waiting out the real 10-minute default and without
+leaving a shorter timeout in place for any other test in the same
+file, the same `agentClient.js` reasoning below applied to this
+module's own env var.
+
+## Why does agentClient read its env vars lazily?
+
+`MISSION_AGENT_URL`/`MISSION_AGENT_TOKEN` used to be read once, at
+module load, independently in four different files.<br>A module-level
+read is exactly what forced `test/diagnostics.test.js` to bust
+`require.cache` and re-require `diagnostics.js` every time a test
+needed a different value -- a dance that would otherwise need
+extending to every module that reads these vars.<br>Reading
+`process.env` fresh inside `agentFetch`/`isConfigured`/`getUrl`/`getToken`
+at call time means any test can just set the env var before calling,
+no re-require needed, for every caller at once.
 
 ## Why does the auth-gate relay the agent's update?
 
@@ -184,18 +579,65 @@ host's internet-facing side (see
 the one that reaches GitHub, so it hands the bytes onward over the
 existing internal auth-gate to agent channel instead.
 
+## Why does the agent verify the staged build's signature itself?
+
+Before this, `/self-update/stage` only checked the uploaded bytes
+against an `X-Sha256` header the same caller supplied -- that
+authenticates nothing by itself, since a leaked bearer token plus the
+right network position could push any exe past it.<br>The real
+signature check against the key-rotation trust root happened only on
+the auth-gate side, before it relayed the bytes onward (see "Why does
+the auth-gate relay the agent's update?" above); anyone who could
+still reach the agent after that hop could push unsigned code.
+
+A key baked into `agent.exe` at build time can't work: the primary
+signing key rotates independently of app releases
+(`scripts/release/rotate-key.js`), and a fixed key would reject a
+manifest signed after a legitimate rotation, bricking self-update
+until someone fixes it by hand.<br>So the agent keeps its own
+persisted trust file (`agent-key-state.json`, seeded from the same
+`keyRotationConstants.js` placeholder keys db.js seeds `key_state`
+from) and replays whatever rotation history the gate posts to
+`/self-update/key-state` (see "Why does relayAgentUpdate post the
+key-state history instead of heading it?" below) through
+`keyRotationVerify.js`'s `verifyKeyState`, the same side-effect-free
+module `keyRotation.js` itself requires -- the agent can't require
+`keyRotation.js` directly, since it pulls in `db.js`'s native sqlite,
+wrong for a standalone Windows exe.<br>Once the trust file reflects
+any relayed rotations,
+`/self-update/stage` verifies `X-Manifest-Signed`/`X-Manifest-Signature`
+against the (possibly just-updated) trusted primary key, then checks
+the uploaded bytes' own hash against that signed manifest's `"agent"`
+download entry -- not a caller-supplied header -- which is what
+actually closes the gap.
+
+## Why does relayAgentUpdate post the key-state history instead of heading it?
+
+It used to ride in an `X-Key-State-History` header on `/self-update/stage`.<br>`key_state.json`
+is an append-only history, never pruned (see "Why is key_state.json an
+append-only history instead of a single record?" below), so it grows
+without bound.<br>Node's default header-size limit
+(`http.maxHeaderSize`, 16 KiB) means that history eventually stops
+fitting in a header at all, and every later relay fails with a 431
+until the install is stuck on an old build it can't self-update past.
+
+Posting it as its own request (`POST /self-update/key-state`, a JSON
+body) has no such limit, and resending the full history every time
+instead of just newer records is deliberately simple: the same
+append-only entry already notes the history stays negligible in size
+even over decades of rotations, so there's no real cost to trim.
+
 ## Why does applyUpdate() exit(0) instead of exit(1)?
 
 Confirmed the hard way in production: `exit(1)` made this deliberate,
 successful handoff look like a failure to systemd, which fired
 `OnFailure=` (the rollback unit) on literally every successful update,
-undoing it before the new slot ever got a real chance.<br>`OnFailure=`
-fires on *every* failed exit, not only once `Restart=` has exhausted
-`StartLimitBurst` and given up, so the unit's own `Restart=always`
-(not `on-failure`, which only restarts on a failing exit) is what
-still brings the new slot up after a clean `exit(0)`.<br>A genuine
-crash is still a non-zero/signal exit, so real bad-update detection
-via `OnFailure=` is unaffected.
+undoing it before the new slot ever got a real chance.<br>The unit's
+`Restart=always` (not `on-failure`, which only restarts on a failing
+exit) is what brings the new slot up after a clean `exit(0)`.<br>A
+genuine crash is still a non-zero or signal exit, and repeated ones
+still reach `OnFailure=`, see "Why does the rollback wait for the start
+limit?".
 
 ## Why does the mission agent have no accounts, just a shared bearer token?
 
@@ -207,13 +649,99 @@ shared bearer token can't tell admins apart, so nothing here can
 destroy a mission file outright.<br>A leaked token can add files and
 move files into `Missions/.trash/`, never erase one for good.
 
+## Why does a colliding upload auto-rename instead of overwriting?
+
+`upload` only ever lists as "Uploading a `.miz` file" in
+`docs/Roles-and-Permissions.md`; nothing says it can replace an
+existing mission, and delete is otherwise "move aside, never
+unlink."<br>An admin with only `upload` overwriting a same-named
+mission outright would bypass both `delete`'s permission gate and
+its trash-not-unlink guarantee.<br>Auto-renaming the *new* upload to
+`<name>(1).miz`, `<name>(2).miz`, ... — file-manager style, the
+existing mission on disk never touched — avoids that bypass without
+needing a new permission or a confirm-overwrite round trip.
+
+## Why does the upload claim its final name with fs.link instead of checking then renaming?
+
+Checking whether `<name>(n).miz` already exists and then renaming the
+tmp file into it leaves an async window between the check and the
+rename; two uploads of the same filename landing in that window both
+pick the same free name, and the second `rename` silently replaces
+the first.<br>`fs.link(tmpPath, finalPath)` claims the name
+atomically: a second upload's `link` call to that same path fails
+with `EEXIST` instead of succeeding, so it retries the next `(n)`
+suffix instead of overwriting anything.<br>`fs.link` only works
+within one filesystem, which this app accepts rather than adding a
+fallback path for: the agent's mission folder lives under a DCS
+install's own `Saved Games` tree, on the same local Windows volume as
+the OS itself, practically always NTFS for any deployment this
+project targets. FAT and network-share installs aren't a supported
+configuration.
+
+## Why does the agent check typeof before every path operation?
+
+`path.basename`, `path.join`, and friends throw `ERR_INVALID_ARG_TYPE`
+on anything that isn't a string, and that throw happens inside an
+async Express 4 handler with no try/catch, so it becomes an unhandled
+rejection and kills the whole process.<br>Confirmed by reproducing it:
+`POST /missions/Inst/download` with `{"missions":[{"a":1}]}` crashed
+the agent via `path.basename`, and an array `instance_name` on
+`/upload` crashed it via `path.join`: a single-element array like
+`["Inst"]` stringifies to `"Inst"` and passes `INSTANCE_NAME_RE.test()`
+by coercion, then reaches `path.join` as the array itself, not a
+string.<br>Checking `typeof === "string"` first, before any other
+validation, closes both without having to reason about what every
+downstream `path.*` call would do with the wrong type.
+
+## Why does safeMissionPath reject empty and dot-led names?
+
+`.` and `""` both resolve to `targetDir` itself once joined and
+resolved, and the old path check had a special case
+(`resolvedFinal !== resolvedTarget && ...`) that let exactly that
+through as "safe."<br>Confirmed by reproducing the crash: downloading
+a mission named `.` passed that check, then
+`fsSync.createReadStream(dir)` emitted an uncaught `EISDIR` with no
+error listener, killing the agent process and every server's control
+channel with it until NSSM restarted it.<br>Rejecting any name that is
+empty or starts with `.` removes the one case the special-case check
+existed for, so the check could be simplified back to a plain
+`startsWith(resolvedTarget + path.sep)`.<br>The same gap let the trash
+route rename the Missions directory into itself (`EINVAL`) after
+already moving earlier names in the same request, which is why every
+name in a trash request is still validated before any file is moved.
+
+## Why do download, trash and restore require .miz, like upload already did?
+
+Upload and the mission list already restricted to `.miz`; download,
+trash and restore did not, only enforcing containment and rejecting
+dot-led names.<br>This tool only ever manages missions, not arbitrary
+files that happen to sit in the same folder, so a user with
+`download` or `delete` could otherwise reach a `.lua`, `.trk`, or
+leftover `.tmp` file the UI never lists.<br>`safeMissionPath`'s
+`requireMiz` option stays optional rather than unconditional, because
+restore resolves a *trash entry's* own on-disk name first (ending in
+`.<timestamp>`, never `.miz`), then separately checks the parsed
+*original* name against the same rule once `parseTrashEntryName` has
+split the suffix back off.
+
 ## Why does agent.js duplicate appLog.js's log format instead of importing it?
 
-This file builds standalone into `agent.exe` with zero dependency on
-`src/`, the same isolation `resolveAgentToken()` relies on.<br>Only
-what gets printed changes here, NSSM's own `AppStdout`/`AppStderr`
-redirection (`install.ps1`) still does the actual writing and
-rotation, unchanged.
+This covers the *write* side only: `installConsoleCapture` here keeps
+its own copy of appLog.js's ndjson shape rather than requiring
+`appLog.js`, since `appLog.js` runs `fs.mkdirSync` at module load, a
+side effect this agent must not trigger.<br>NSSM's own
+`AppStdout`/`AppStderr` redirection (`install.ps1`) still does the
+actual writing and rotation, unchanged.
+
+## Why does agent.js's GET /logs use logTail.js instead of appLog.js?
+
+The *read* side has no such side effect, so `readTailEntries` and
+`parseLogLine` live in `logTail.js`, a module with no top-level code,
+required by both `appLog.js` and `agent.js`.<br>`GET /logs` reads only
+`AGENT_LOG_TAIL_BYTES` (512 KiB, comfortably above 1000 lines in this
+format) instead of the whole file, the same reasoning as
+`checkRollback`'s own byte tail, then re-renders each parsed entry back into an
+ndjson (or raw, for an unparseable line) line for the response.
 
 ## Why does the agent persist its own generated token instead of requiring one upfront?
 
@@ -225,6 +753,30 @@ prompt.<br>The value itself is never logged, only which of these two
 cases happened, since `agent.log` is easy to end up pasted into a
 chat or a screen share.
 
+## Why does Content-Disposition carry two filenames?
+
+RFC 6266 clients don't decode percent-escapes in the plain `filename`
+parameter, so a mission named `My Mission.miz` sent as
+`filename="My%20Mission.miz"` could save under that literal encoded
+name instead of the real one.<br>`filename*=UTF-8''<encoded>` is the
+form browsers actually decode, but a client that doesn't understand
+it falls back to `filename=`, so both are sent: a quoted ASCII
+fallback (non-ASCII bytes replaced, `"`/`\` backslash-escaped per
+quoted-string syntax) for the clients that ignore `filename*`, and
+the real UTF-8 name in `filename*` for the ones that don't.
+
+## Why does multer need defParamCharset: "utf8"?
+
+multer's own default, `'latin1'`, reads a multipart filename's UTF-8
+bytes as latin1, mangling anything non-ASCII — the deployer community
+is German-speaking, so names like `Übung` are expected, not an edge
+case.<br>Without this, the gate's own upload route mangles the name
+once, then forwards it to the agent in a new `FormData` that fetch
+re-encodes as UTF-8, which the agent's multer (with the same default)
+decodes as latin1 a second time, doubly garbling the file on
+disk.<br>Both multer instances — the gate's upload route and the
+agent's `/upload` — need the fix, not just one.
+
 ## Why isn't the DCS install path confined to a fixed root?
 
 Unlike `instanceName`, which is confined under `SAVED_GAMES_ROOT`,
@@ -232,6 +784,32 @@ the install path for pulling a webgui bundle is arbitrary admin-typed
 input with no fixed root to confine it to.<br>This is the same trust
 level an account-manager admin already has via `instance_name` and
 mission uploads, not a new privilege boundary.
+
+## Why does readWebguiPort anchor its regex per line?
+
+The original `/webgui_port\W*=\W*(\d+)/i` had no line anchor and let
+`\W*` span newlines, so a commented-out example line (`-- webgui_port
+= 8088`, a real pattern DCS itself writes into a fresh
+`autoexec.cfg`) or an unrelated key like `my_webgui_port` would match
+and silently report the wrong port.<br>Anchoring per line
+(`^\s*webgui_port\s*=\s*(\d+)\s*(?:--.*)?$`, with `m` so `^`/`$` match
+line boundaries) fixes both, while still tolerating a trailing Lua
+comment on the real line.<br>Taking the last match when several exist
+mirrors how Lua itself would evaluate repeated assignments in the
+same file.
+
+## Why doesn't the webgui proxy fall back to a default port?
+
+It used to, to 8088 when an instance's `autoexec.cfg` had no
+`webgui_port` line.<br>Two unconfigured instances, or one unconfigured
+instance sharing a host with another instance that happens to use
+8088, would collide: an admin scoped to the unconfigured instance's
+token still got proxied straight into the other instance's control
+port, breaking the scoping `src/serverProxy.js` otherwise
+guarantees.<br>Confirmed no real deployment relies on the
+fallback -- every instance gets an explicit port via
+`/admin/servers/webgui-ports` -- so `requireWebguiPort` now 502s
+instead of guessing.
 
 ## Why does the agent use a "current" junction instead of NSSM's own config?
 
@@ -243,14 +821,27 @@ own exit-based flip: no `sc.exe`/NSSM call is needed, the Windows
 service's own restart-on-exit policy brings the process back up
 through the now-repointed junction.
 
+## Why does the commit handler build the junction under a temp name first?
+
+`fs.symlink` can fail partway through (permission, a locked directory,
+antivirus), and the old approach removed `current` before recreating
+it, so a failure there left no junction at all and the next NSSM
+restart couldn't find `agent.exe`.<br>Building `current.new` first and
+only then swapping it in means a failure during the build step leaves
+the original `current` completely untouched, and a failure during the
+swap step leaves a known-good junction sitting at `current.new` for
+manual recovery (rename it to `current`, restart), logged with that
+exact path so it's easy to find.
+
 ## Why does views.js read the DB for the update icon?
 
 Every other piece of page data is loaded by `server.js` and passed
-in, but the update-available sidebar icon has to show on every
-authenticated page.<br>Threading one more parameter through every
-single page function's call site for a single cheap synchronous read
-isn't worth it, and `updateCheck.js`'s own DB read is a single-row
-`SELECT`, not network I/O, so this stays fast.
+in, but the update-available and diagnostics sidebar icons both have
+to show on every authenticated page.<br>Threading one more parameter
+through every single page function's call site for a single cheap
+synchronous read isn't worth it, and `updateCheck.js`/`diagnostics.js`'s
+own DB reads are single-row `SELECT`s, not network I/O, so this stays
+fast.
 
 ## Why are icons inlined instead of referenced via <img src>?
 
@@ -297,6 +888,26 @@ rather than replacing it.<br>Trusting the full chain would let a
 client spoof `req.ip` with their own header and dodge the login rate
 limiter, so only the one real hop (nginx itself) is trusted.
 
+## Why is there a separate per-IP login throttle?
+
+The existing per-username bucket (`ip:username`) lets one IP spray
+unlimited usernames, five wrong passwords each, with no ceiling on
+total attempts or on the bcrypt-cost-12 compute each one
+costs.<br>`RATE_LIMIT_IP_MAX_ATTEMPTS` (20, four times the
+per-username ceiling) adds a second bucket keyed on IP alone, under
+its own `"login-ip"` purpose, checked alongside the per-username one
+in `/login` — either ceiling being hit blocks the attempt. 4x gives
+enough headroom for a few real usernames behind one shared NAT
+address to each mistype a password a couple of times without
+tripping it.<br>Unlike the per-username bucket, this one is never
+cleared on a successful login: one correct login out of a spray
+shouldn't reset the count, since the bucket exists specifically to
+bound a spray across many usernames, not to track one legitimate
+user's own mistakes.<br>This is defense-in-depth on top of the real
+network boundary, not a substitute for it — see
+`docs/Deployment-Topology.md`'s own note on `trust proxy` and
+`X-Forwarded-For`.
+
 ## Why do static assets get a 1-day cache lifetime?
 
 Without it, every page load or reload sends a fresh conditional
@@ -315,6 +926,44 @@ the current password first, then signing out every other session, is
 what lets the real account owner kick out anyone (or anything
 hijacked) still logged in elsewhere.
 
+## Why does change-password use a separate rate-limit bucket from login?
+
+Change-password now rate limits the current-password check, through
+the same `login_attempts` machinery `/login` uses (`rateLimitKey`'s
+`purpose` parameter, default `"login"` so every existing `/login`
+call site stays untouched), under its own `"change-password"` prefix
+rather than sharing `/login`'s bucket.<br>A stolen-session attacker
+guessing the current password here would otherwise also lock the
+real owner out of `/login` itself, which is the one path that still
+works once the session is dead.<br>Keyed on `req.admin.username`
+(the authenticated identity, from the session), not a body field.
+
+## Why does /s/:slug redirect to add its own trailing slash?
+
+Express's default non-strict routing already matches a bare `GET
+/s/foo` to the same `app.get("/s/:slug/", ...)` handler that serves
+`/s/foo/`, so the index HTML loads either way.<br>The problem is the
+browser's address bar, not the server: it stays at `/s/foo`, and the
+served page's own relative asset URLs (`js/app.js`, `styles.css`)
+resolve against that missing segment, landing on `/s/js/app.js`, which
+`requireServerAccess` then answers with "Unknown server." for the slug
+`js`.<br>The handler checks `req.path` first (it reports
+`/s/foo` or `/s/foo/` exactly as received, unlike `req.originalUrl`
+which also carries the query string) and redirects 302, not 301, so a
+later slug rename is never cached by the browser.
+
+## Why does webgui-ports confirm use hidden fields instead of a signed token?
+
+Only site admins reach `/admin/servers/webgui-ports`, so there's no
+adversary who'd benefit from tampering with their own hidden
+fields.<br>The guard this closes is a race with reality changing
+between review and click — a server added, or an instance's
+`autoexec.cfg` edited, in between — not distrust of the reviewer, so
+a plain hidden `instance_name`/`port` pair per reviewed row, compared
+server-by-server against a freshly recomputed proposal on confirm, is
+enough.<br>The comparison is order-based, safe because
+`serversDb.getAllServers()` orders by `id`, a stable order.
+
 ## Why is webgui-static/ synced explicitly rather than automatically?
 
 This is an explicit admin action, the same shape as the webgui-ports
@@ -330,6 +979,19 @@ sync *from*.
 scratch directory placed elsewhere (e.g. under `local-only/`) would
 share a filesystem with it.<br>A sibling directory is guaranteed to,
 which is what makes the fast, atomic swap-via-rename actually safe.
+
+## Why does a failed backup cleanup not fail the swap?
+
+`swapDirectoryInto` (shared by server.js's webgui-sync and
+updateCheck.js's `stageAuthGateSlot`) renames the old contents aside,
+renames the new contents into place, then tries to remove the now-
+unused backup.<br>The rename pair is what actually matters: once both
+have succeeded, the swap is done and the caller's own success path
+(reloading the webgui index template, continuing the self-update) is
+correct to run.<br>A `backupDir` that can't be removed afterward (a
+locked file, a permission problem) is a leftover few kilobytes on
+disk, not a reason to report the whole sync or update as failed, so
+it's logged with `console.warn` instead of thrown.
 
 ## Why is webgui-static/ gitignored instead of shipped?
 
@@ -386,6 +1048,90 @@ DCS install, never a per-server secret.<br>Mirroring that same
 shortcut here, for the reverse-proxied case, is exactly as legitimate
 as the app's own file://+localhost path already is.
 
+## Why does the missions page fetch its lists concurrently?
+
+`fetchMissionsList` and `fetchTrashList` are two independent agent
+round trips -- neither needs the other's result, so awaiting them one
+after another only adds a second network hop's worth of latency to
+every missions-page load (and every POST that re-renders it) for no
+reason.<br>`Promise.all` runs them together, with the trash fetch
+kept behind the same `access.canDelete` gate it already had, as a
+`Promise.resolve([])` stand-in when it doesn't apply -- so a
+view-only or download-only admin still pays for exactly one agent
+call, not two.
+
+## Why does the download handler remove its own Content-Type header on failure?
+
+The download handler sets `Content-Type: application/zip` and
+`Content-Disposition` from the agent's response headers, then pipes
+the agent's body straight through with `pipeline`.<br>`stream/promises`'
+`pipeline()` destroys every stream it's given, including the
+destination, as soon as one of them errors -- even before a single
+byte has been written and before `res.headersSent` becomes
+`true`. A repro confirmed this directly: a source that errors before
+its first byte leaves `res` with `headersSent=false,
+destroyed=true`.<br>That splits this handler into two genuinely
+different failure paths, not one. A pre-pipeline failure (`agentFetch`
+itself rejecting, or the agent answering a non-200) never touches
+`res` at all, so the outer `catch` removes the already-`res.set()`
+headers and falls back to `renderMissionsPage` for the error --
+without that removal, the error page would render as html but still
+carry the zip's `Content-Type` and `Content-Disposition`, so the
+browser would try to save and open it as a corrupt zip file instead
+of showing the error. A pipeline failure, by contrast, always finds
+`res` already destroyed, so its own local `.catch` only calls
+`res.destroy(err)` to reset the connection -- attempting a reply
+there would throw on an already-destroyed stream.<br>The agent's own
+three download/bundle handlers apply the same split, with one
+exception: its single-mission download opens the file before setting
+any header at all, so a failure that narrow (the file vanishing in
+the moment between the earlier existence check and this open) still
+gets a real 500 body -- cheap to offer there, since it's one file,
+checked to exist moments earlier, unlike the zip and tar-bundle sites,
+where headers are already streaming by the time a per-entry read
+could fail.
+
+## Why doesn't the mission download have a body-stream timeout?
+
+The download handler only bounds the wait for the agent's response
+headers, with its own `AbortController` and the same default timeout
+`agentClient` would otherwise apply.<br>Once the agent answers and the
+body starts streaming to the browser, no further deadline applies --
+a large mission file on a slow but healthy connection should not be
+cut off just because it takes a while, and there is no reliable
+"stalled" signal to distinguish from "still transferring" once bytes
+are flowing.<br>The safety net instead lives in the `catch`: a
+mid-stream failure calls `res.destroy(err)` rather than `res.end()`,
+so the browser's connection resets instead of looking like a
+successfully completed, merely truncated, download.
+
+## Why does the index injection use a function replacer instead of a string one?
+
+A string second argument to `String.prototype.replace` treats `$&`,
+`` $` ``, `$'`, `$$` and `$<name>` as special, expanding them against
+whatever the regex matched.<br>`APP_JS_SCRIPT_RE` has no capture group
+today, so `$1` in the bootstrap stays literal by accident, not by
+design -- adding a capture group later, or a `$`-containing token
+anywhere in the bootstrap script, would silently corrupt the injected
+JS with no error, just a webgui that shows "server not
+responding".<br>A function replacer's return value is inserted
+verbatim, with no such expansion, closing that off for good regardless
+of what the regex or the bootstrap script later become.
+
+## Why does the fetch shim rebuild a Request instead of just reading its url?
+
+A plain string is the common, confirmed-real case (`fetch(url, options)` is
+the only shape the actual synced DCS webgui bundle ever calls), so that
+path's existing two-argument `nativeFetch.call(this, rewritten, init)`
+shape is left untouched on purpose.<br>A `Request` object carries its own
+method, headers and body; reading only its `.url` and discarding the rest
+would silently turn a POST into a GET with no body.<br>`new Request(rewritten,
+input)` rebuilds one at the rewritten url while copying everything else
+from the original by standard Fetch-spec structural property access -- this
+is defensive hardening for a call shape the current bundle doesn't use,
+not a fix for an observed bug, since `webgui-sync` can point this app at a
+different DCS install (and so a different bundle) at any time.
+
 ## Why is the back button anchored to the navbar brand?
 
 The real DCS webgui has no link back to the auth-gate dashboard, so
@@ -402,6 +1148,36 @@ Leaving `better-sqlite3`'s native handles to garbage collection or
 finalizers has crashed the process during teardown instead of exiting
 cleanly, so shutdown closes the database explicitly before exiting.
 
+## Why does every async handler need asyncHandler?
+
+Express 4 wraps a synchronous handler's own throw in a try/catch, but
+has no idea an `async` handler's returned promise can reject, so a
+rejection inside one becomes an unhandled rejection instead of a
+caught error, taking the whole process down on the very next bug, not
+just the one that happened to be found and fixed first.<br>Confirmed
+present-day, not just a future risk: before this fix, `GET
+/missions/:instanceName`'s `Promise.all`/`fs.stat` call, `POST
+/missions/:instanceName/trash`'s `fs.mkdir`, `src/server.js`'s own
+`GET /s/:slug/missions` (a malformed mission-agent reply crashed the
+whole process, not just that one request), and several other routes
+in both `src/server.js` and `src/agent.js` ran with no `try`/`catch`
+at all.<br>`(req, res, next) => fn(req, res, next).catch(next)` is
+hand-rolled rather than a dependency (`express-async-handler` or
+similar) because it's one line and both files already minimize their
+own dependency surface.
+
+## Why does the crash handler exit immediately with no graceful close?
+
+Reaching `unhandledRejection`/`uncaughtException` at all means a bug
+got past every `try`/`catch` and `asyncHandler`, so the process is in
+an unknown state; attempting a graceful shutdown (closing the DB,
+draining in-flight requests) risks hanging or corrupting further
+rather than just exiting.<br>Logging first, two-tier (`console.error`
+for a short always-visible line, `console.debug` for the full detail
+behind `/admin/logs`'s verbose filter) matters more here than a clean
+shutdown, since the service supervisor (`Restart=always`) brings the
+process back up immediately either way.
+
 ## Why does launcher.js never update itself?
 
 It's deliberately tiny: read which slot is active, run that slot's
@@ -413,6 +1189,13 @@ Node itself.<br>It sits at the top level, a sibling of `releases/a/`
 and `releases/b/`, so systemd's `ExecStart` targets it directly and
 never needs to change across updates. Changing it is a manual,
 deliberate step (edit it over SSH, restart the service by hand).
+
+It does read `process.env.ACTIVE_SLOT_PATH`/`AUTH_GATE_STATE_DIR`
+directly, the same precedence `stateDir.js` uses for that one path.
+Reading an env var needs no package, so this doesn't break the
+zero-dependency rule above, and without it a custom `--state-dir`
+install would have the launcher and the real app disagreeing about
+where the A/B flip lives.
 
 ## Why is the node.exe zip's sha256 checked into the script instead of fetched fresh?
 
@@ -432,19 +1215,87 @@ in `src/updateCheck.js` re-stringifies the same keys (everything except
 reordering the fields would make a genuinely valid manifest fail
 verification.
 
+## Why does the service unit redirect stdout/stderr to their own file, not the app log?
+
+A true native crash (a segfault, a V8 fatal error) never reaches
+`uncaughtException`, since no JS runs at all to catch it; the OS-level
+`StandardOutput=append:`/`StandardError=append:` redirect is the only
+thing that can still capture it.
+
+It used to point at the same `auth-gate.log` file `AUTH_GATE_LOG_PATH`
+already writes structured lines to, mirroring the Windows side's
+`AGENT_LOG_FILE`/NSSM `AppStdout`/`AppStderr` pairing, so one crash
+dump could land mid-file without a viewer change (`appLog.js`'s
+`readRecentEntries` already renders a line that fails to parse as
+JSON as a raw row instead of breaking the page). That turned out to
+cause two confirmed problems, both reproduced directly rather than
+just reasoned about:
+
+1. **Every ordinary log line was written twice.** `appLog.js`'s
+   `installConsoleCapture()` calls both the original `console.*`
+   method (real stdout/stderr, captured by the OS redirect into
+   `auth-gate.log`) and its own `appendLine()` (a second, direct
+   `fs.appendFileSync` into the same file). One `console.log()` call
+   produced two lines — the plain message and the structured JSON —
+   doubling every row `/admin/logs` showed.
+2. **Rotation leaked disk, invisibly.** `appendLine()` rotates by
+   `fs.renameSync`-ing the live file to `.1`. systemd opens its
+   `StandardOutput`/`StandardError` fd once, at service start, and
+   keeps it open for the service's whole lifetime — a rename doesn't
+   follow that fd. After one rotation, systemd's fd keeps writing into
+   the now-`.1` file; after a second, that file is itself renamed away
+   again, and systemd's fd is left attached to a fully unlinked inode —
+   invisible to `ls -l` on the directory, discoverable only via `ls -l
+   /proc/<pid>/fd`, growing without bound for as long as the service
+   runs.
+
+The Windows mission agent doesn't share this: `agent.js`'s own
+`installConsoleCapture()` only ever calls the *original* console
+method with the JSON-formatted line — there's no second, independent
+file write or rotation logic anywhere in `agent.js`. NSSM's
+`AppStdout`/`AppStderr` is the only writer and `AppRotateOnline=1` the
+only rotator, and NSSM reopens its own handle on rotation, so there's
+no second writer and no stale-fd race to begin with.
+
+The fix gives the OS-level redirect its own dedicated
+`auth-gate-native-crash.log`, decoupled from the self-rotated
+structured log (`scripts/linux/install.sh`'s `NATIVE_CRASH_LOG_PATH`).
+A genuine crash is still captured — that redirect's only job — and
+`/admin/logs` no longer doubles every line. The cost: a crash dump no
+longer lands inline in the same timeline `/admin/logs` shows, so an
+admin checks the dedicated file separately over SSH. That file sees
+nothing under normal operation (only a real segfault/V8 fatal writes
+to it, which kills the process and triggers `Restart=always`), so its
+own unbounded growth is no longer an invisible leak, just an ordinary,
+visible, by-name file that only ever grows on a rare real crash.
+
 ## Why is the rollback a separate systemd unit?
 
-It runs whenever `dcs-webgui-auth-gate.service`'s `OnFailure=` fires,
-which (after the exit(0)/`Restart=always` fix, see "Why does
-applyUpdate() exit(0) instead of exit(1)?") now only happens for a
-genuine failed exit, not a successful update's deliberate
-handoff.<br>This is deliberately a *separate* unit, not logic inside
-the app, because the `dcs-webgui-auth-gate` service account has no
-sudo (confirmed during the A/B design's own live-infra audit), so it
-cannot call `systemctl` itself.<br>Flipping `active-slot` back and
-restarting is correct precisely because a failed start always just
-happened in whichever slot an update flipped *to*, so "the other
-slot" is always the last one that was actually working.
+It runs when `dcs-webgui-auth-gate.service`'s `OnFailure=` fires,
+which is once the start limit is used up (see "Why does the rollback
+wait for the start limit?").<br>This is deliberately a *separate* unit,
+not logic inside the app, because the `dcs-webgui-auth-gate` service
+account has no sudo (confirmed during the A/B design's own live-infra
+audit), so it cannot call `systemctl` itself.<br>It flips
+`active-slot` to the other slot. After a failed update, that is the
+last version that worked.
+
+## Why does the rollback wait for the start limit?
+
+A rollback is meant for a version that cannot run, not for one crash.
+From systemd 254 on, a unit with `Restart=` passes through the failed
+state before every restart, and that fires `OnFailure=` each time. One
+`kill -9` of a healthy gate switched it to the previous release.<br>
+`RestartMode=direct` restarts without the failed state, so
+`OnFailure=` fires only when `StartLimitBurst` is used up. Older
+systemd does not know the key, logs that, and already behaves this way
+(checked on 249 and 252).
+
+The window is `StartLimitIntervalSec=120`. Three starts and their 5 s
+pauses must fit inside it, so a broken version has up to 35 s to crash
+each time. A version that hangs without exiting is not caught.<br>
+Manual restarts count too: a fourth within the window rolls back a
+healthy gate, unless `systemctl reset-failed` ran first.
 
 ## Why does the rollback unit hardcode its own paths?
 
@@ -456,18 +1307,55 @@ rollback is exactly the kind of event `/admin/logs` exists to surface,
 so it's worth logging here too, not just via `systemctl`'s own
 journal.
 
-## Why is every %s doubled in this ExecStart?
+## Why does the rollback unit call reset-failed before start?
 
-Systemd expands a bare `%` as its own unit-file specifier syntax
-*before* the shell ever sees the line (a bare `%s` alone means "the
-invoking user's default shell"), not just inside the shell's own
-`printf`.<br>Confirmed the hard way in production: a bare `%s` here
-silently turned `printf %s "$NEW"` into `printf /usr/bin/bash
-"$NEW"`, writing the literal text `/usr/bin/bash` into `active-slot`
-instead of `"a"`/`"b"`, corrupting the one thing this unit exists to
-fix, the first time it ever actually fired.<br>`%%` is the escape for
-a literal `%` in any `ExecStart=` line, same as it would be for `%i`,
-`%n`, or any other specifier.
+The real unit's `OnFailure=` only fires after it has already hit its
+own `StartLimitBurst`/`StartLimitIntervalSec`, so by the time the
+rollback unit runs, `dcs-webgui-auth-gate` is in systemd's rate-limited
+"failed" state.<br>A plain `systemctl start` on a rate-limited unit is
+refused ("Start request repeated too quickly") until
+`systemctl reset-failed` clears it or the interval passes, which would
+leave the service down right when the rollback is supposed to bring it
+back.<br>Confirmed with a throwaway `systemd --user` unit: the refusal
+and the `reset-failed` fix both reproduce exactly as described.
+
+## Why is the rollback logic a separate .sh file, not inline in ExecStart?
+
+An inline `ExecStart=/bin/sh -c '...'` line is parsed twice over:
+systemd's own unit-file specifier syntax expands a bare `%` *before*
+the shell ever sees the line, and systemd's own `ExecStart=` value
+escaping consumes backslash sequences like `\"` meant for the inner
+shell's `printf`, before the shell gets to interpret them
+itself.<br>Both bit in production: the specifier expansion once
+silently turned `printf %s "$NEW"` into `printf /usr/bin/bash "$NEW"`,
+writing the literal text `/usr/bin/bash` into `active-slot` instead of
+`"a"`/`"b"`; separately, the `\"` consumption broke the JSON log
+line's own quoting, which (reproduced on a throwaway, non-root unit)
+made POSIX `printf` recycle its now-truncated format string once per
+leftover word, producing repeated garbled output instead of one
+well-formed line.<br>Moving the logic into its own `.sh` file that
+`ExecStart=` merely invokes removes both parsers from the picture at
+once: systemd treats the `ExecStart=` value as a plain command line,
+not a string it escapes or expands, so the script's own `%s` and `\"`
+are exactly what the shell sees.
+
+## Why does DcsSavedGamesRoot default to the installing user?
+
+DCS server installs conventionally run as whatever account was used
+to install the service, and the service itself always runs as
+LocalSystem (no `-ObjectName` is ever set in the NSSM registration
+block below), so there's no ACL mismatch between the installing
+user's own "Saved Games" folder and the account the service runs
+under.<br>Auto-detecting which account DCS actually runs under was
+considered and rejected: the installing user's own folder is right
+for the common case (one admin installs both DCS and this agent), and
+a dedicated-account setup (the `dcsservice` examples throughout this
+script and its docs) already needs `-DcsSavedGamesRoot` passed
+explicitly for other reasons, so there's no real case that falls
+through a gap.<br>The post-check warning (an empty-but-existing
+folder) is a hint, not a hard failure, since an empty folder is also
+just what a brand new DCS install looks like before its first server
+is ever created.
 
 ## Why does install.ps1 only ever point the junction at slot a?
 
@@ -483,6 +1371,25 @@ staged-but-not-yet-active update in `releases\b\`: fine for a config
 change, but worth knowing before re-running this right after an
 update was staged.
 
+## Why is there a separate upgrade package?
+
+The auth-gate updates its own code from the web page, but not the
+service files. Only those need a manual step, so a release that changes
+them ships them on their own.<br>The web update also puts a copy into
+`releases/`, but that folder belongs to the service account. Running
+an installer from there with `sudo` would let a compromised gate
+become root.<br>The package cannot make a first install: it holds no
+application code.
+
+## Why does install.ps1 not use Remove-Item on the current junction?
+
+Windows PowerShell 5.1 treats a junction like a folder with content.
+`Remove-Item` on it asks whether to remove all child items, so every
+re-run stopped at that prompt with the agent service already down.
+<br>`[System.IO.Directory]::Delete()` without the recursive flag removes
+the junction alone. On a real folder that holds files it fails
+instead of deleting them.
+
 ## Why does install.ps1 stop the service twice?
 
 On a host that's already installed and running, `releases\a` holds
@@ -492,6 +1399,32 @@ executable.<br>Stopping it before the copy, not just before
 re-registering further down, is what actually makes re-running this
 script safe.<br>The full stop-and-remove-via-NSSM teardown still runs
 again later, right before re-registering the service.
+
+## Why are bind address and firewall remote-address two separate install params?
+
+`-AgentBindAddress` and `-AuthGateAddress` cover two independent
+axes: bind address is which local interface the agent listens on,
+firewall remote-address is which remote address may connect.<br>A
+host could need one without the other — a single-NIC host has
+nothing to bind narrower, but still wants the firewall scoped — so
+collapsing them into one parameter would force a false coupling.<br>
+Both default to open, with a loud warning rather than a refusal to
+install, matching this script's existing `-DcsSavedGamesRoot`
+precedent: an unattended re-install must not start failing just
+because these two optional flags weren't repeated.
+
+## Why does install.ps1 only update a firewall rule's scope when AuthGateAddress is passed?
+
+Re-running this script for an unrelated reason (a new NSSM version, a
+config change) must never silently change an already-scoped firewall
+rule's behavior.<br>Before, the firewall block only ever created a
+missing rule and never touched one that already existed, so a later
+re-run with a new `-AuthGateAddress` had no effect at all on it.<br>Now
+an existing rule's `-RemoteAddress` is updated only when
+`-AuthGateAddress` was actually passed on this run; an omitted
+parameter is treated as "no change requested," never as "requested
+Any," so a previously-restricted rule is never silently widened back
+to open just because a later re-run left the flag off.
 
 ## Why are both NSSM checksums pinned instead of fetched fresh?
 
@@ -517,7 +1450,50 @@ slots, the same way `.env` is shared on the auth-gate side.
 `AGENT_LOG_FILE` is pinned for the identical reason, and to the exact
 path `AppStdout`/`AppStderr` already write to, since `/admin/logs`
 relays through this same file and has to agree with where NSSM is
-actually writing it.
+actually writing it. `AGENT_KEY_STATE_FILE` is pinned for the same
+slot-local-default reason again, see
+[Why does the agent migrate a legacy key-state file?](#why-does-the-agent-migrate-a-legacy-key-state-file)
+for what an install from before this pin needs on top of it.
+
+## Why does install.sh leave an existing active-slot file alone?
+
+`scripts/linux/install.sh` is designed to be safe to re-run, the same
+property `install.ps1` already has on the mission-agent side.<br>The
+one-time manual prerequisites it replaces always wrote `active-slot`
+unconditionally, because they were only ever meant to run once. A
+script meant to be rerun cannot do the same: a production deployment
+that has since self-updated onto slot b would get silently rolled
+back to slot a on every rerun, just from an admin tweaking an
+unrelated `.env` value. Permissions on the file are still fixed every
+run; only its content is write-once.
+
+## Why does install.sh read the deployed unit file for its rerun defaults, not .env?
+
+Install directory and service account are not `.env` keys, so the
+usual "current `.env` value as the default" rule has nothing to read
+for them. Each is still remembered across a re-run anyway, taken from
+the already-installed `dcs-webgui-auth-gate.service`'s own
+`WorkingDirectory=`/`User=` lines, the one fixed, always-present
+source of truth checked before `.env`'s own location can even be
+known.
+
+## Why is .env chmodded 600 on every write, instead of once at the end?
+
+`set_env_value` writes through a `touch`, an awk redirect into a
+`.tmp` file, and a `mv`.<br>`mv` on the same filesystem is a rename,
+so the file that survives it carries whichever mode the `.tmp` file
+had, not whatever mode the old `.env` had — a single `chmod` at the
+very end of `install.sh` would still leave every intermediate write
+briefly world-readable under the default `0644` umask.<br>Chmodding
+right after `touch` (first creation) and right before every `mv`
+(every later call) closes that window on both paths.<br>`UMask=0077`
+in the service unit covers the other half: every file the running
+service creates itself (the sqlite db plus its `-wal`/`-shm` files,
+`auth-gate.log`, the webgui-sync scratch and backup dirs) is private
+from creation, not just `.env`.<br>The rollback unit, which appends
+to the native-crash log, needs neither: it runs as root with no
+`User=`/`UMask=` of its own, and root bypasses file-mode checks
+entirely on Linux, so tightening that file's mode can't block it.
 
 ## Why does assertNoBrokenTableForms exist?
 
@@ -547,3 +1523,390 @@ directory, not copied from the working tree's own install.<br>That
 keeps devDependencies (`esbuild`, `postject`) out of every shipped
 archive, and makes the lockfile the single source of truth for what's
 actually in it.
+
+## Why doesn't applyUpdate() run npm install in the new slot?
+
+It used to, right after staging. Removed after reproducing on the
+real production VM: that service account is created with `useradd
+--no-create-home`, so `HOME` resolves to `/nonexistent`.<br>The moment
+npm needed to touch its cache for anything beyond a no-op, it died
+with `EACCES: permission denied, mkdir '/nonexistent'`, aborting the
+whole update before the active-slot pointer ever flipped.
+
+The staged slot's `node_modules` is already complete and correct: it
+comes straight from the same archive `npm ci --omit=dev` built
+against its own pinned lockfile, see "Why is node_modules rebuilt
+fresh instead of copied?" above.<br>There's nothing left for a second
+`npm install` to do, confirmed on the real VM too: run against that
+already-correct `node_modules`, the same command reports "up to date"
+and exits clean without ever touching the cache.
+
+The one native dependency, `better-sqlite3`, uses N-API
+(`NAPI_VERSION=10` in its own `binding.gyp`) and ships a prebuilt
+binary per platform, both specifically so it never needs rebuilding
+for a different Node version. Whatever the original motivation was,
+an ABI mismatch was never actually a risk for this dependency.
+
+## Why is key-state/rotation a separate signed record?
+
+`signed_updates.json` already has its own trust root (`key_state`'s
+primary key, checked on every routine release).<br>Folding key
+rotation into that same file would force its
+signature to become conditional — dual-signed only in months a
+rotation happens to land — and would recouple release cadence to
+rotation cadence for no reason. A separate record, on its own fixed
+`key-state` tag, lets a leaked key get revoked the moment it's
+noticed, with no new app version and no change to how
+`signed_updates.json` itself is built or signed.
+
+## Why is key_state.json an append-only history instead of a single record?
+
+A rotation record's vouch signature is checked against whatever the
+*surviving* slot's key the verifying install currently has, not
+whatever the record's own author had.<br>When `key_state.json` held
+only the newest record, overwritten in place, an install that missed
+two rotations between hourly checks (secondary rotated, vouched by the
+old primary; then primary rotated, vouched by the *new* secondary)
+only ever saw the second record. Its own stored secondary was still
+the old one, so that vouch could never verify, and the install
+rejected that record and every later one forever. That is the exact
+failure key rotation exists to avoid, happening to key rotation itself.
+
+`key_state.json` is now a JSON array of every rotation record ever
+issued, oldest first, never pruned (ed25519 records are tiny; even
+decades of rotations stay negligible). `checkKeyState()` replays the
+whole array in order on every check, re-reading trusted state between
+records, so a record vouched by a key the same batch just rotated in
+verifies correctly. However far behind an install falls, it just has
+more records to replay; it can never get permanently stuck. Fixed
+before the feature's first real use: no `key_state.json` had ever been
+published, so there was no live consumer of the old single-record
+format to migrate.
+
+## Why does verifyManifest read key_state instead of a hardcoded constant?
+
+Key rotation only matters if revoking a leaked key actually changes
+which key the update path trusts, not just a record in
+`key_state`.<br>`verifyManifest()` now reads
+`key_state.primary_public_key_pem` fresh on every check, so a
+rotation applied by the hourly `checkKeyState()` poll takes effect on
+the very next update check, with no new app release. Secondary is
+never accepted here, only primary, matching the existing
+single-signature manifest format; secondary stays reserved for
+vouching a primary rotation record, which already carries two
+signatures.
+
+A production deployment was already live when this was wired up,
+trusting only the old hardcoded key. That release's own manifest had
+to stay signed with the old key for that reason alone; only the
+release after it could sign with the new primary key, by explicit
+`sign-updates.js --key` override.
+
+## Why does key_state seed rotated_at with a fixed date instead of install time?
+
+`verifyKeyState()`'s replay guard rejects any rotation record whose
+`rotated_at` isn't strictly newer than what's already trusted, which
+is what stops an attacker replaying an old, previously-valid
+record.<br>Seeding `primary_rotated_at`/`secondary_rotated_at` with
+the install's own first-run time meant a real rotation published
+before a given install's first run was rejected by that install
+forever, keeping it on a key that may have already been revoked. The
+seed is instead `INITIAL_KEY_ROTATED_AT` in
+`src/keyRotationConstants.js`, fixed at the date the two keys
+themselves were created and the same on every install, so it is older
+than any real rotation will ever be. No guarded migration was needed
+for this fix: `key_state` had not yet shipped in a released version
+when the bug was found.
+
+## Why was a third hardcoded key, guarding a compromised GitHub account, dropped?
+
+Neither the primary nor the secondary private key ever touches
+GitHub — both live in `local-only/keys/` or the maintainer's own
+password manager.<br>`verifyKeyState()`'s own signature checks already
+mean an attacker who only has GitHub account or token access can, at
+most, delete or replace the `key-state` release's asset with
+something that fails verification (denial of service), never get a
+forged rotation accepted. A third key would guard against a threat
+that doesn't exist here.
+
+## Why is tooling split into automatable and user-run-only halves?
+
+The secondary private key is the only thing that makes rotating
+primary a real two-key decision rather than theater.<br>As long as it
+is read only by a script the user runs themselves, in their own
+terminal, it never has to pass through any other machine, service, or
+automated tool, no matter where the rest of the tooling lives. That's why
+`sign-key-state-with-secondary.js` is a separate, minimal script that
+reads the key and prints only the resulting signature — never the key
+itself, never a finished, publishable file — leaving the actual
+publish step to `rotate-key.js primary-finalize`, which only ever
+touches that pasted-back signature.
+
+## Why do key rotation constants live in their own file?
+
+`db.js` seeds `key_state`'s initial row from the two hardcoded public
+keys, and needs them at module load time, before anything else is
+set up.<br>Putting them in `src/keyRotation.js` instead would force
+`db.js` to require a module that itself requires `db.js`, the same
+circular-dependency shape `updateConstants.js` already exists to
+avoid for the version-check side.
+
+## Why is next_target_rotation_at jittered?
+
+A fixed 30-day clock would make the exact day of the next rotation
+predictable from the previous one's own timestamp.<br>Jittering it a
+few days either way, computed fresh each time a rotation is applied,
+only helps against an attacker trying to time an attack around that
+moment — it does nothing to shrink how long an already-stolen key
+stays usable before someone notices and rotates it by hand.
+
+## Why is there no admin UI surface for key rotation?
+
+This is not a deployer or site-admin concern at all — every
+deployment trusts the same two keys this project's own maintainer
+controls, the same person who already runs `rotate-key.js` by
+hand.<br>No individual deployment ever rotates its own keys, so
+there is nothing for an admin UI to expose. Checking `key_state`
+directly in the database, the same way `update_state` is checked, is
+enough for the one person who ever needs to.
+
+## Why does archive-old-release.sh skip key_state.draft.json?
+
+`rotate-key.js` keeps an in-progress rotation's draft
+(`key_state.draft.json`) in `local-only/release/`, the same directory
+`archive-old-release.sh` sweeps into the version archive before every
+release build.<br>A release cut between the draft and finalize steps
+would archive the draft along with everything else, and finalize
+would then fail to find it, stranding the rotation until someone
+moves the draft back by hand.<br>The two key PEM files live under
+`local-only/keys/`, never in `RELEASE_DIR`, so they're never at risk;
+`key_state.json` does live here too, but every rotation step rewrites
+it unconditionally from `local-only/keys/`'s own history, so archiving
+a stale copy costs nothing.
+
+## Why does the agent migrate a legacy key-state file?
+
+`AGENT_KEY_STATE_FILE` is now pinned to `InstallDir` by `install.ps1`,
+matching `MISSION_AGENT_TOKEN_FILE`/`AGENT_LOG_FILE`.<br>An install
+from before that pin has its real trust state sitting at the old
+slot-relative default instead. Copying it once, the first time the
+pinned path is empty, means re-running `install.ps1` after an
+upgrade never looks like a factory-reset of trust to an admin who
+didn't ask for one.
+
+## Why is the relay timeout size-scaled instead of fixed?
+
+The mission upload and the agent's own self-update stage both relay
+a body through `agentClient.agentFetch`, which otherwise applies one
+fixed `AGENT_RELAY_TIMEOUT_MS` (60s default) meant for small
+pings.<br>A mission upload can be 200MB and the staged agent build
+~90MB; either can still be transferring well past 60s on a slow
+gate-to-agent link, long after the agent itself received every
+byte. A fixed larger constant would just move the same cliff to a
+bigger file. Scaling the deadline by the body's own size, against a
+deliberately pessimistic 256 KB/s floor, lets a slow link degrade
+instead of aborting a transfer that was always going to finish.
+
+## Why does errorHandler pass through 4xx status and message?
+
+`errorHandler` used to hard-code every error to a 500 with a generic
+message, including body-parser's own 400 (bad JSON) and 413
+(oversized body), which Express already sets `err.status` for.<br>
+Those messages carry no server internals — this codebase already
+sends `err.message` straight to callers everywhere else, e.g. every
+"Could not stage update: ..." site — so passing them through is no
+new leak, and it tells the caller what was actually wrong instead of
+a generic 500. A 4xx is logged at `warn`, not `error`: a client
+mistake isn't an unhandled server fault. The 500 path is unchanged:
+generic message, `error` level, no message leak.
+
+## Why does applyUpdate refuse without AUTH_GATE_STATE_DIR or ACTIVE_SLOT_PATH?
+
+`stateDir.js` and `launcher.js` resolve the active-slot path with
+identical precedence for both vars, diverging only on the final
+fallback, when neither is set: each then falls back to a path
+relative to its own module's directory, and those are genuinely
+different directories in the real A/B layout (inside the current
+release slot for the gate, the install root for `launcher.js`).<br>A successful
+update would then flip the slot the gate wrote to, while the
+launcher restarts into the slot it already had, silently splitting
+the gate and the agent onto different versions. Refusing up front,
+before any download, is cheaper than discovering the mismatch after
+a slot flip that already happened.
+
+## Why does webgui-sync keep serving the old template after a failed reload?
+
+Extracting and swapping the new bundle into `webgui-static/` and
+reloading `webguiIndexTemplate` from it used to share one `try`
+block, so an unreadable `index.html` after a successful swap
+reported "Sync failed" even though the live files on disk were
+already the new, complete bundle.<br>The two are split now: a reload
+failure only ever means this process's in-memory cache is stale
+until the next restart or a successful reload, not that the sync
+itself failed, so it keeps serving the old in-memory template and
+reports "Synced, but could not reload..." instead of dropping to a
+503 state that would make a cosmetic reload hiccup look like a worse
+outage than it is.
+
+## Why does the permissions popup keep its own live state?
+
+`render()` used to always run from a fresh `JSON.parse` of the
+button's own `data-access` attribute, a snapshot frozen at page
+load.<br>`toggle()` only ever mutated the DOM cells, never that
+snapshot, so closing and reopening the same popup without a page
+reload showed stale grants: a toggle from earlier in the session
+reverted to "denied" on reopen, and a failed request's revert only
+restored the one clicked cell, leaving the rest of that row
+mismatched from the server. Keeping one persistent `state` object per
+row, updated on every successful toggle and restored wholesale (not
+cell-by-cell) on a failed one, keeps the popup's view consistent with
+the server across any number of opens within the same page load.
+
+## Why does loadWebguiIndexTemplate throw on anything but a missing file?
+
+Its own comment used to say it would "warn (never throw)", but the
+body already threw on any non-`ENOENT` read error (a permission
+problem, or `webgui-static/` itself being a file, not a
+directory).<br>It's called from two places with very different
+needs: once unguarded at module load, and once inside the webgui-sync
+reload path's own try/catch, which depends on the throw to show its
+distinct "Synced, but could not reload index.html" flash instead of a
+silent false success. Making the function itself never throw would
+have fixed the startup crash-loop at the cost of silently breaking
+that already-shipped reload-failure distinction. The real fix leaves
+the function's throw behavior exactly as it already was — only its
+comment was wrong — and wraps just the one caller that needed it: the
+startup call now catches the error, keeps `webguiIndexTemplate` null,
+and remembers the error so `/s/<slug>/`'s 503 can distinguish "not
+installed yet" from "couldn't be read" instead of always showing the
+former.
+
+## Why does webgui-sync/confirm guard against a concurrent sync?
+
+`swapDirectoryInto` does an `existsSync`/`rename`/`rename` sequence
+with no lock of its own.<br>Two concurrent `POST
+/admin/servers/webgui-sync/confirm` requests could interleave: one
+moves `webgui-static/` to its own backup, the other then sees it
+missing and renames its own tmp dir into place first, and the first
+request's own renames onto the now-occupied target fail, surfacing a
+raw rename error and stranding a `webgui-static.swap-backup-*`
+directory on disk. A process-local `webguiSyncInFlight` flag, checked
+before anything touches the filesystem, answers a second request
+immediately instead. `stageAuthGateSlot` (the self-update path) needs
+no equivalent guard here: it already has its own `updateInFlight`
+flag for its own concern, and its target directory
+(`releases/<idle slot>`) never overlaps `webgui-sync`'s
+(`webgui-static/`) — `swapDirectoryInto` only ever races against a
+concurrent call on the same `targetDir`.
+
+## Why does the rollback script install outside $INSTALL_DIR?
+
+`install.sh` used to install the rendered rollback script at
+`$INSTALL_DIR/scripts/systemd/...sh`, inside the same tree it chowns
+to the service account right afterward for `$AUTH_GATE_STATE_DIR`.<br>
+The service account could rename that `scripts/` directory aside and
+substitute its own script, then crash the unit until its start limit
+is used up so root's `OnFailure=` runs it — turning a compromised
+service account into root. The fix installs the rendered copy at
+`/usr/local/lib/dcs-webgui-auth-gate/`, a root-owned, FHS-appropriate
+path for a locally-installed package's own internal executable,
+mirroring the already-root-owned `/etc/systemd/system/` used for the
+unit files themselves. `$AUTH_GATE_STATE_DIR` itself staying
+service-owned is unchanged — that's a separate, broader question
+about who owns the install directory, out of scope for this fix.
+
+## Why does the rollback script validate active-slot and refuse a symlinked log?
+
+The rollback unit runs as root against two files the service account
+owns.<br>Before this fix it read `active-slot` with no validation and
+wrote both files with `>`/`>>`, which follow a symlink straight
+through to its target. A compromised service account could point
+`auth-gate.log` at a root-owned path and inject arbitrary text into
+`active-slot` to have it appended as root on the next automatic
+rollback. The fix narrows `active-slot`'s value to `a`/`b` (anything
+else maps to `a`, the same tolerant default `readActiveSlot` already
+used), writes it through a tmp-file-plus-rename (`rename(2)` replaces
+a symlink's own directory entry instead of following it, unlike `>`;
+see "Why does the rollback script write active-slot as the service account?"
+below for who does that write), and refuses the log
+append outright when the log path is a symlink. The log-append check
+is still a check-then-write race in POSIX `sh` — no atomic "append if
+not a symlink" exists — so it narrows the window rather than closing
+it; closing it fully would mean moving off a plain log file, which
+`checkRollback`'s own marker scan still depends on, a larger redesign
+kept out of this fix's scope.
+
+## Why does the rollback script write active-slot as the service account?
+
+The tmp-file-plus-rename above still wrote the tmp file as root, under
+a predictable name, through `>`, which follows a symlink. The service
+account owns the state dir, so it could plant symlinks at likely names
+and have the next automatic rollback overwrite a root-owned file.<br>The
+script now does that write through `runuser` as the service account. A
+planted symlink can then only reach what that account could already
+write.<br>It also keeps `active-slot` owned by the account that has to
+read it.<br>Creating the tmp file with `mktemp` as root was tried and
+dropped: `mktemp` creates mode 0600, which left `active-slot`
+unreadable to the service, and root would still be writing into a dir
+the account controls.<br>If `runuser` fails, for example on a wrong
+`SERVICE_ACCOUNT`, `set -eu` stops the script before anything changes.
+
+## Why does checkRollback read a byte tail instead of readRecentEntries?
+
+`readRecentEntries` reads the whole log file (up to the 5 MB rotation
+cap) just to return its last N lines, which is fine for `/admin/logs`
+loaded on admin demand.<br>`checkRollback` instead polls every 5
+minutes looking for one fixed marker, so the same whole-file read
+turned into a recurring cost with no benefit: `readTailEntries` seeks
+to the last 256 KB of the file and reads only that, comfortably
+covering well over 1000 typical log lines without ever reading the
+full file. `/admin/logs` keeps `readRecentEntries` as-is — a byte
+budget would blur its "exact last N lines" guarantee for a page that
+was never the cost problem in the first place.
+
+## Why does the trash/restore render-not-awaited test mock serversDb.getAccess instead of closing the database?
+
+The first draft closed the test's own sqlite connection right before
+firing the trash/restore request, mirroring a `SQLITE_BUSY`-class
+failure.<br>That hits the wrong code: `requireServerAccess` runs its
+own synchronous db read first, through `hasPermission`, so a closed
+connection throws there and never reaches the final, previously-
+unawaited `renderMissionsPage` this test is actually about.
+`hasPermission` also calls `servers.js`'s local `getAccess` function
+directly, not through the exported `serversDb.getAccess` reference,
+so mocking that reference leaves `requireServerAccess`'s own check
+untouched and only intercepts the one call that does go through it:
+`loadMissionAccess`'s, deep inside the unawaited render. Throwing
+there on the mock's first call reaches exactly the line this fix
+changed.
+
+## Why does the upgrade test also search the release archive?
+
+The release build moves the previous release into
+`local-only/release-archive/` before it builds anything.<br>A build
+that fails after that step leaves `local-only/release/` without a
+previous release, and a plain rerun would find nothing to compare
+against.<br>With `--below <version>` the test takes the newest built
+release older than the one being built, from either place.<br>Without
+the flag it uses `local-only/release/`, which is what development work
+wants: there `package.json` still holds the last released version.
+
+## Why does webgui-sync refuse a bundle that holds links?
+
+The bundle is an archive built on the DCS host and unpacked on the
+gate's own machine. A link inside an archive is the usual way to make
+an unpacker write outside its target folder, and the `tar` library has
+had several such flaws.<br>A DCS `WebGUI` folder holds plain files and
+folders only, so the gate refuses symbolic and hard links outright.
+The sync fails as a whole, so a partial copy never replaces the live
+one.<br>The self-update archive is unpacked without this filter: its
+hash is covered by the release signature, and `node_modules/.bin`
+holds links.
+
+## Why does package.json override minimatch under readdir-glob?
+
+`archiver` depends on `readdir-glob`, which pins `minimatch` 10, a
+version with open advisories. The override moves that one dependency to
+the patched 11.<br>The app never reaches this code, it only adds files
+by path. Remove the override once `readdir-glob` asks for 11 itself.
+

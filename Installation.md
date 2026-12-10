@@ -13,17 +13,25 @@ maintainer concern, not a normal install step.
    ([GitHub Releases](https://github.com/SpurGetreide54/dcs-webgui-auth-gate/releases)),
    `.tar.gz` or `.zip`. It already includes `node_modules`. No build
    step.
-2. Unpack it on the VM.
-3. Copy `.env.example` to `.env` and fill it in. See
-   [Configuration](Configuration).
-4. Set `COOKIE_SECURE=true`. It needs real HTTPS, from a reverse
-   proxy in front. See [Deployment Topology](Deployment-Topology).
-5. On the reverse proxy, add a second server block for
+2. Unpack it anywhere on the VM. It needs real HTTPS in front, from a
+   reverse proxy. See [Deployment Topology](Deployment-Topology).
+3. On the reverse proxy, add a second server block for
    `WEBGUI_CONTROL_PORT` (default 8088), with its own TLS passthrough.
    The browser dials this port directly. See
    [Architecture](Architecture) for why.
-6. Start it. The next step sets it up as a supervised service. See
-   [A/B Self-Update](A-B-Self-Update).
+4. Run the guided installer as root:
+   ```
+   sudo sh scripts/linux/install.sh
+   ```
+   It writes `.env`, deploys the a/b slot layout, and starts it as a
+   supervised systemd service, all in one step. Safe to re-run. See
+   [A/B Self-Update](A-B-Self-Update) for what it sets up, and the
+   script's own top comment for every field it can be pre-seeded
+   with.
+
+   To configure by hand instead, copy `.env.example` to `.env`,
+   fill it in (see [Configuration](Configuration)), and follow
+   [A/B Self-Update](A-B-Self-Update)'s prerequisites manually.
 
 ## mission-agent
 
@@ -34,12 +42,20 @@ maintainer concern, not a normal install step.
 2. Unpack it on the physical host.
 3. Install it as a Windows service:
    ```
-   .\install.ps1 -DcsSavedGamesRoot "C:\Users\dcsservice\Saved Games"
+   .\install.ps1
    ```
    This wraps `agent.exe` with NSSM, so Windows restarts it on crash
-   and on boot.
-4. Bind it only to the interface reachable from the auth-gate VM.
-   Keep it off the host's internet-facing side.
+   and on boot. Defaults to the installing user's own "Saved Games"
+   folder; pass `-DcsSavedGamesRoot "C:\Users\dcsservice\Saved Games"`
+   instead when DCS runs under a dedicated account.
+4. Bind it only to the interface reachable from the auth-gate VM, and
+   restrict the firewall rules to that VM's address:
+   ```
+   .\install.ps1 -AgentBindAddress "10.0.0.5" -AuthGateAddress "10.0.0.10"
+   ```
+   Omitting either leaves the agent reachable from any source on any
+   interface, with a warning at install time. Keep it off the host's
+   internet-facing side.
 5. Read the generated token, and copy it into the auth-gate's
    `MISSION_AGENT_TOKEN`:
    ```
@@ -49,20 +65,18 @@ maintainer concern, not a normal install step.
 
 ### Windows Firewall
 
+`install.ps1` creates two program rules automatically,
+`DcsWebguiAgent-SlotA` and `DcsWebguiAgent-SlotB`, each pointed at one
+A/B slot's real resolved path (`releases\a\agent.exe` and
+`releases\b\agent.exe`). `uninstall.ps1` removes both. No manual step
+needed.
+
 `current` is a directory junction, a symlink-style path.<br>Windows
-Firewall does not match a program-path rule against a symlink path.<br>Point each rule at the real resolved target instead. Keep two rules,
-one per A/B slot, both always present:
-
-```
-releases\a\agent.exe
-releases\b\agent.exe
-```
-
-Whichever slot `current` points at next, a matching rule is already
-there.<br>A single port rule
-(`New-NetFirewallRule -Protocol TCP -LocalPort <AgentPort>`) avoids
-this entirely, at the cost of not scoping the hole to this one
-program.
+Firewall does not match a program-path rule against a symlink path,
+which is why there are two per-slot rules instead of one pointed at
+`current\agent.exe`.<br>Whichever slot `current` points at next, a
+matching rule is already there. See
+[FAQ](FAQ#why-does-a-windows-firewall-rule-need-two-copies-one-per-slot).
 
 ## Values that must match on both sides
 

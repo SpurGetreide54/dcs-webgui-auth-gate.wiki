@@ -13,7 +13,13 @@ Both the auth-gate and the mission-agent can update themselves.
 4. It relays and commits the mission-agent's own matching update.
 5. It flips the active-slot pointer and exits.
 6. The service supervisor restarts into the new slot.
-7. A version that fails to start rolls back automatically.
+7. A version that fails to start rolls back automatically, after three
+   starts within 120 seconds. One crash only restarts it. The
+   rollback unit clears the failed unit's start-limit hit
+   (`systemctl reset-failed`) before restarting it, since a unit that
+   just hit its `StartLimitBurst` refuses a plain `systemctl start`
+   otherwise. See
+   [Why.md](Why#why-does-the-rollback-unit-call-reset-failed-before-start).
 
 A 60-second cooldown follows every trigger. It stops a double-click,
 or a page reload, from starting a second update on top of one still
@@ -40,27 +46,50 @@ yet:
 - a stable `launcher.js` at the top level, outside both slots, for
   systemd to always point at
 
-This is not automated. It touches root-owned systemd config and
-restructures the app's own directory layout, so a human does it once,
-deliberately.<br>Routine updates after this need no further manual
-steps.
+Both sides automate this now, each safe to re-run:
+`scripts/linux/install.sh` on the VM, `install.ps1` on the physical
+host. Routine updates after this need no further manual steps.
 
 ### auth-gate side (on the VM)
 
-1. Add these three lines to `.env`, if not already there:
-   ```
-   WEBGUI_STATIC_PATH=/var/www/dcs-webgui-auth-gate/webgui-static
-   ACTIVE_SLOT_PATH=/var/www/dcs-webgui-auth-gate/active-slot
-   AUTH_GATE_LOG_PATH=/var/www/dcs-webgui-auth-gate/auth-gate.log
-   ```
-   Each value must point outside either A/B slot's own directory. A
-   value left at its slot-relative default breaks differently per
-   variable. See [FAQ](FAQ) for `ACTIVE_SLOT_PATH` specifically.
+Run the guided installer as root, from the unpacked release:
 
-   `AUTH_GATE_LOG_PATH` must also match the hardcoded `LOG_FILE` in
-   `scripts/systemd/dcs-webgui-auth-gate-rollback.service` exactly.
-   That unit runs as root, separately from the main service, and
-   cannot read `.env`.
+```
+sudo sh scripts/linux/install.sh
+```
+
+It derives `AUTH_GATE_STATE_DIR`, creates both slot directories,
+seeds slot A, copies `launcher.js` to the top level, and installs
+both systemd units, in one step. See the script's own top comment
+for every field it can be pre-seeded with, and
+[Installation](Installation) for where it fits in a fresh deploy.
+
+#### Doing it by hand instead
+
+1. Add this line to `.env`, if not already there:
+   ```
+   AUTH_GATE_STATE_DIR=/var/www/dcs-webgui-auth-gate
+   ```
+   It must point outside either A/B slot's own directory — the
+   install root itself, sibling to `releases/`. A value left at a
+   slot-relative default breaks every path it derives. See
+   [FAQ](FAQ) for the active-slot pointer specifically.
+
+   This value must also match the hardcoded `STATE_FILE`/`LOG_FILE`
+   paths in `scripts/systemd/dcs-webgui-auth-gate-rollback.sh`
+   exactly (`<AUTH_GATE_STATE_DIR>/active-slot` and
+   `<AUTH_GATE_STATE_DIR>/auth-gate.log`). That script runs as root,
+   separately from the main service, and cannot read `.env`.
+
+   The same script has a `SERVICE_ACCOUNT=` line. If your service runs
+   under another account than `dcs-webgui-auth-gate`, change it to
+   match, or the rollback fails. `scripts/linux/install.sh` fills in
+   all three lines itself.
+
+   (The older `WEBGUI_STATIC_PATH`/`ACTIVE_SLOT_PATH`/
+   `AUTH_GATE_LOG_PATH`/`SQLITE_PATH` vars still work individually
+   instead, see [Configuration](Configuration), but a fresh setup
+   should use `AUTH_GATE_STATE_DIR`.)
 
 2. Create both slot directories.<br>Seed slot A with the code already
    running, so the first real update has something to diff against:
@@ -77,14 +106,24 @@ steps.
    you skip it.
 
 3. Copy `launcher.js` to the top level. It is not part of either
-   slot. Install both unit files:
+   slot. The rollback unit's own logic lives outside `AUTH_GATE_STATE_DIR`
+   entirely, in a root-owned directory the service account can't touch —
+   see [Why.md](Why#why-does-the-rollback-script-install-outside-install_dir) —
+   which its `ExecStart=` just invokes, so copy it there too before
+   installing the unit files, rewriting `ExecStart=` to match:
    ```
+   sudo mkdir -p /usr/local/lib/dcs-webgui-auth-gate
+   sudo cp releases/a/scripts/systemd/dcs-webgui-auth-gate-rollback.sh /usr/local/lib/dcs-webgui-auth-gate/
+   sudo mkdir -p scripts/systemd
+   sudo cp releases/a/scripts/systemd/dcs-webgui-auth-gate.service releases/a/scripts/systemd/dcs-webgui-auth-gate-rollback.service scripts/systemd/
+   sudo sed -i 's#^ExecStart=.*#ExecStart=/bin/sh /usr/local/lib/dcs-webgui-auth-gate/dcs-webgui-auth-gate-rollback.sh#' \
+     scripts/systemd/dcs-webgui-auth-gate-rollback.service
    sudo cp scripts/systemd/dcs-webgui-auth-gate.service scripts/systemd/dcs-webgui-auth-gate-rollback.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl restart dcs-webgui-auth-gate
+   sudo systemctl enable --now dcs-webgui-auth-gate
    ```
 
-4. Confirm it restarted through the new launcher:
+4. Confirm it started through the new launcher:
    ```
    systemctl status dcs-webgui-auth-gate
    ```
@@ -94,7 +133,9 @@ steps.
 
 ### mission-agent side (on the physical host)
 
-Re-run `install.ps1` once:
+Re-run `install.ps1` once, with whatever `-DcsSavedGamesRoot` the
+original install used (it now defaults to the installing user's own
+"Saved Games" folder if omitted — see [Installation](Installation)):
 
 ```
 .\install.ps1 -DcsSavedGamesRoot "C:\Users\dcsservice\Saved Games"
