@@ -229,9 +229,8 @@ entirely: this project already has a live deployment with real stored
 admin password hashes, and pre-hashing changes every hash's input
 going forward, needing a hash-version marker and a re-hash-on-login
 upgrade path for every account created before that shipped. That's
-real migration work, filed separately
-(`local-only/todo/pre-hash-passwords-before-bcrypt.md`) rather than
-bundled into this fix.
+real migration work, filed as a separate todo rather than bundled
+into this fix.
 
 The form fields show a plain hint instead of a `maxlength` attribute:
 HTML's `maxlength` counts UTF-16 code units, not bytes, so it can't
@@ -451,6 +450,35 @@ right release regardless of publish order, without depending on a
 maintainer remembering to mark the key-state release as a
 pre-release.
 
+## Why do update channels use a signed record instead of the version suffix?
+
+GitHub only marks a release as pre-release or latest, and the check
+(`fetchLatestVersionRelease`) takes the newest release without
+looking at its tier.<br>Reading the tier from the version suffix does
+not fit either: `1.7.1-alpha` outranks `1.7.0-beta` by SemVer, and
+moving a version from alpha to beta would mean a new build with a new
+suffix, so what ships is not what was tested.
+
+A small record under the fixed release tag `channels` maps each tier
+to a version: `{ sequence, signed_at, channels: { alpha, beta, stable } }`,
+signed with the same key as `signed_updates.json`.<br>Promoting a
+version is one signed edit of that record, with no rebuild, so the
+artifact that was tested on alpha is the one that reaches beta.<br>The
+version string stays as built, so a gate on the beta channel can run
+`1.7.1-alpha`.
+
+A channel takes its own tier and every more mature one, newest
+first.<br>Without that, a gate on beta would never see a release that
+went to stable.<br>The `sequence` only rises, and a record with a lower
+one than the highest seen is refused, so an old record cannot be
+replayed.
+
+The record sits on its own release, like the key-state record, and
+that release has no `signed_updates.json`, so gates from before
+channels skip it.<br>Those gates take the newest release, which makes
+them follow alpha.<br>Never tick GitHub's pre-release box on a version
+release: those gates skip such a release and would stop updating.
+
 ## Why does checkForUpdate re-throw its own errors?
 
 `checkForUpdate` only ever updates `update_state` for display, never
@@ -573,11 +601,13 @@ no re-require needed, for every caller at once.
 
 ## Why does the auth-gate relay the agent's update?
 
-The agent has no internet access of its own by design, kept off the
-host's internet-facing side (see
+The agent needs no internet access for its own update, and the host
+is kept off the internet-facing side (see
 [Deployment Topology](Deployment-Topology)).<br>The auth-gate is
 the one that reaches GitHub, so it hands the bytes onward over the
-existing internal auth-gate to agent channel instead.
+existing internal auth-gate to agent channel instead. Downloading a mod
+from a link is the one job that gives the agent an outbound request, see
+[Why does the agent fetch mod links from the internet?](#why-does-the-agent-fetch-mod-links-from-the-internet).
 
 ## Why does the agent verify the staged build's signature itself?
 
@@ -810,6 +840,25 @@ guarantees.<br>Confirmed no real deployment relies on the
 fallback -- every instance gets an explicit port via
 `/admin/servers/webgui-ports` -- so `requireWebguiPort` now 502s
 instead of guessing.
+
+## Why does the agent wait for its bind address instead of exiting?
+
+With `-AgentBindAddress` set, the agent binds one address.<br>On a
+host whose interface comes up late after a boot (a Hyper-V virtual
+switch, for example), that address does not exist yet, and `listen`
+fails with `EADDRNOTAVAIL`.<br>Exiting makes NSSM restart the agent
+after its 5 second delay, and an exit within about 1.5 seconds also
+trips NSSM's throttle, which lengthens the restarts.
+
+The agent therefore tries `listen` again every 5 seconds while the
+error is `EADDRNOTAVAIL`, and logs it once at the start and then once a
+minute.<br>A service dependency in `install.ps1` cannot do this:
+Windows has no dependency that means "this IP address exists", only
+ones on whole services such as the network stack.
+
+Only `EADDRNOTAVAIL` is waited on.<br>`EADDRINUSE` and `EACCES` are
+configuration errors that waiting does not fix, and a crash with a log
+line is more visible than a running service that never answers.
 
 ## Why does the agent use a "current" junction instead of NSSM's own config?
 
@@ -1413,6 +1462,17 @@ install, matching this script's existing `-DcsSavedGamesRoot`
 precedent: an unattended re-install must not start failing just
 because these two optional flags weren't repeated.
 
+The installer judges the bind address it will write, whether passed or
+reused from the installed service. The agent hands the text straight
+to `listen`, and only an empty value means every interface, so the
+installer warns about every value that acts the same or breaks the
+setup:<br>`0.0.0.0` and `::` bind every interface, a loopback address
+cannot be reached from the auth-gate VM, an address that no local
+interface has stops the service from starting, and one outside the
+private ranges may face the internet.<br>A value that is not an IP
+address stops the script, because the agent would pass a hostname to
+DNS. All other cases stay warnings, as above.
+
 ## Why does install.ps1 only update a firewall rule's scope when AuthGateAddress is passed?
 
 Re-running this script for an unrelated reason (a new NSSM version, a
@@ -1425,6 +1485,124 @@ an existing rule's `-RemoteAddress` is updated only when
 parameter is treated as "no change requested," never as "requested
 Any," so a previously-restricted rule is never silently widened back
 to open just because a later re-run left the flag off.
+
+For the same reason the warning about open firewall rules reads the
+rules first: with `-AuthGateAddress` omitted, it stays quiet when every
+slot rule exists and has a remote address, and the output names that
+address.
+
+## Why does install.ps1 reuse the values of the installed service?
+
+The installer removes and registers the service again on every run, so
+a run that left out a flag used to drop the value that flag had set.<br>
+`DCS_SAVED_GAMES_ROOT` fell back to the installing user's folder, the
+port to 4000, and a pinned token or a narrowed bind address simply
+vanished.<br>The installer now reads the environment of the installed
+service from the registry first, the same value the upgrade guide
+used to tell you to read by hand. For each setting a flag passed on
+this run wins, then the stored value, then the built-in default.
+
+A flag is "passed" even when it is empty (`$PSBoundParameters`), so
+`-AgentBindAddress ""` or `-MissionAgentToken ""` is how you drop a
+stored value. There is no reset switch, because one would also drop the
+values you wanted to keep.
+
+Variables the installer does not know are carried over as they are, so
+a variable added by hand, or by a later release, survives a re-run
+without the installer having to learn its name. The three file paths
+(`MISSION_AGENT_TOKEN_FILE`, `AGENT_LOG_FILE`,
+`AGENT_KEY_STATE_FILE`) are the exception: they are always written from
+`InstallDir`, see "Why are token and log paths pinned to InstallDir?".
+
+The output names what was reused. The token is only named, never
+printed, because console output gets pasted into logs and chats. Other
+variables are shown by name only, as the installer cannot know whether
+one of them is a secret.
+
+Same shape as `scripts/linux/install.sh`, which takes its defaults from
+the deployed `.env`.
+
+## Why is the installer window a front end that runs install.ps1?
+
+The window (`scripts/windows/install-gui.ps1`) holds no install logic.<br>
+It reads the values of the installed service, shows them as fields and
+checkboxes, builds the parameters of `install.ps1` from what changed and
+runs it as a child process, showing the output in a log box.
+
+One script keeps the install behaviour (stop, copy, junction, service,
+firewall, stored values), so the command line and the window cannot drift
+apart, and the scripts that call `install.ps1` with parameters (the VM
+checks) test the same code a click runs. The alternative, moving the logic
+into functions that both share, would rewrite a tested script and would
+break the single `install-<version>.ps1` release file, which has to stay
+one file.
+
+Only the fields that differ from the stored values are passed. A left-out
+parameter keeps its stored value (see "Why does install.ps1 reuse the
+values of the installed service?"), so values the window does not show,
+like extra variables set by hand, stay as they are. A cleared field is
+passed empty, which is how that script drops a value. Unticking the
+"only accept the auth gate's address" box passes `Any`, because an empty
+address never widens a firewall rule on purpose (see "Why does install.ps1
+only update a firewall rule's scope when AuthGateAddress is passed?").
+
+The window gives the child its parameters as one `-EncodedCommand`, a
+base64 text of the whole call with every value as a quoted string literal.
+That avoids Windows command line quoting, where a value with a quote, a
+trailing backslash or a leading dash would be read wrong.
+
+The log box shows the output stream of the child and drops its error
+stream when that starts with `#< CLIXML`. An encoded command with a
+redirected error stream repeats every `Write-Host` line there as XML, the
+same text is already on the output stream, and a stopped run writes its
+"Failed: ..." line to the output stream too. NSSM prints UTF-16, so its
+lines hold NUL characters that would cut a line short in the box, they are
+removed before a line is shown.
+
+The token the window shows is the one the agent uses: a token set on the
+service wins, the generated one in `agent-token.txt` is the fallback. The
+agent writes that file only when no token is set, so with a chosen token
+the file does not exist.
+
+## Why does only the installer window ask for administrator rights?
+
+The window starts itself again through the UAC prompt when it is not
+elevated. `install.ps1` and `uninstall.ps1` do not: they keep
+`#Requires -RunAsAdministrator` and stop with an error.<br>A script that a
+VM check or an automation runs must fail where it stands. A UAC prompt in a
+session nobody watches hangs the run instead, and the output of the
+elevated copy never reaches the shell that started it.<br>The window is
+for a person at the screen, who can answer the prompt, and the scripts it
+starts inherit its elevation.
+
+## Why does the agent run the restart countdown itself?
+
+The countdown lives in the agent on the DCS host, not in the auth gate.<br>
+The control port of a server answers on 127.0.0.1 only, so only the agent
+can send the chat warnings, and only the agent can find and stop the
+process.<br>If the gate ran the clock, a gate restart (a self-update, a
+rollback) in the middle of a countdown would lose it after the players
+were already warned.
+
+The countdown is kept in the agent's memory only. If the agent restarts
+during a countdown, the countdown is gone and nothing is stopped. The
+players got a warning and no restart, which is the safe side of the two
+possible mistakes.
+
+The process is found by its `-w <instance_name>` argument, which equals
+`servers.instance_name`, and looked up again at zero, not trusted from
+the start of the countdown. A server started without `-w` cannot be told
+apart from another one, so a restart is refused for it, and so is a
+request where two processes carry the same name.<br>The process is
+ended at once, the way you would end it by hand. A scheduled task per
+instance on the host starts it again, the agent does not start servers.
+
+A restart needs a `webgui_port` for the instance, because the warnings
+go through it. Without one the request is refused instead of stopping a
+server with players on it and no warning.<br>A chat line that fails
+(the control port is busy or down) is logged and the countdown goes on:
+the admin asked for a restart, and a dead control port is often the very
+reason for it.
 
 ## Why are both NSSM checksums pinned instead of fetched fresh?
 
@@ -1910,3 +2088,186 @@ version with open advisories. The override moves that one dependency to
 the patched 11.<br>The app never reaches this code, it only adds files
 by path. Remove the override once `readdir-glob` asks for 11 itself.
 
+
+## Why does the agent answer the status from a short cache and not a timer?
+
+The dashboard needs the state of each server every few seconds, and
+only while somebody looks at it.<br>A timer inside the agent would ask
+every control port around the clock, also at night, and a hung server
+would pile up requests.<br>So the gate asks, the dashboard page asking
+every 10 seconds is the period. The agent keeps each answer for 5
+seconds and runs one refresh at a time per server, so ten open
+dashboards cost one round, and nobody looking costs nothing.<br>The
+process list is shared by all servers in a round, the maximum player
+count is cached for 60 seconds because it changes with a restart only.
+
+## Why does the player count leave out the server itself?
+
+A dedicated server joins its own player list as a player, so the list
+is one longer than the number of people on it.<br>The dashboard shows
+the list length minus one, never below zero.
+
+## Why does the stylesheet link carry a content hash?
+
+Static files get a one-day cache lifetime, so a browser that loaded the
+stylesheet yesterday keeps using it after an update. A new page then
+meets old styles for up to a day.<br>The link now ends in `?v=` and a
+short hash of the file, computed once at start. A changed stylesheet
+gives a new address and is fetched at once, an unchanged one stays
+cached.
+
+## Why does the agent keep mods in one library and link them into servers?
+
+A mod can weigh gigabytes, and several servers on one host often run
+the same one.<br>The agent keeps one copy per mod version in
+`_mod-library` under the saved games root and puts a folder link
+(a junction on Windows) at the mod's own folder inside each server, such
+as `Mods\tech\<name>`.<br>Switching a mod on or off is then a link made
+or removed, so it takes no copy time and no second copy on disk, and a
+server can run its own version.<br>The parent folders stay real folders,
+because DCS and its tools treat a link higher up less reliably.<br>Files
+outside a mod's own folder, such as a hook script, are copied one by
+one. The agent never overwrites an existing file, never writes into
+`Config` or `Logs`, and never writes through a link it did not make.<br>
+`_mod-library` is refused as a server name, because it sits next to the
+instance folders.<br>What is on per server lives in the library's
+`_state` folder, not in the server's folder, so a server folder holds
+nothing of the agent's but the links and copies.
+
+## Why does the agent guess where a mod archive belongs?
+
+Mod archives come in many shapes: with the `Mods\tech\<name>` structure,
+with the mod folder at the top, inside a wrapper folder named after the
+download, or with the files lying flat.<br>The agent strips wrapper
+folders that hold nothing of their own, takes a folder with `entry.lua`
+as a mod folder and one with `description.lua` as a livery, and offers
+`Mods\tech\<name>` as the default place. An archive that already has
+`Mods`, `CoreMods`, `Liveries` or `Scripts` at the top is kept as it is.<br>The
+guess is only a proposal on the review page, never installed unseen: the
+agent cannot know a mod's category, and a livery needs its unit, which no
+archive says.<br>A mod made of several archives is one library version:
+the parts merge into the same folders, and two parts that bring the same
+file are refused, because a silent overwrite would hide which one wins.
+
+## Why does the review page show a mod type and not a package kind?
+
+A user asks what a mod is (an aircraft, a tech object like a pylon, a
+terrain), not how its archive was laid out.<br>The page therefore shows the
+type that DCS itself gives a mod through its folder: `Mods\<group>\<name>`
+or `CoreMods\<group>\<name>` is of the type `<group>`, a folder under
+`Liveries` is a livery. An archive that brings its own structure shows the
+types of the mods inside it, the agent searches the structure folders for
+folders with an `entry.lua` or `description.lua`.<br>The type follows the
+destination field, because the destination is what decides the group DCS
+loads the mod from. An edit of the field changes the type shown, so a wrong
+guess is visible before anything is installed.<br>An archive without
+structure gets only a hint: a mod whose `entry.lua` calls `make_flyable` is
+offered under `Mods\aircraft`, everything else under `Mods\tech`. The
+file names no type itself, so this is a guess and the page says why.
+
+## Why does the agent run 7-Zip as a program and check the list first?
+
+A mod archive may be a zip, a 7z or a rar, and the agent is one
+bundled program with no archive library for all three.<br>It runs
+`7z.exe` from the agent folder with the arguments as a list, never through a
+shell, so a file name cannot become a command.<br>Before anything is
+unpacked it reads the archive's list and refuses a link, an encrypted
+file, an empty archive, or a path that leaves its folder. The same list gives the
+unpacked size for the disk check.<br>After unpacking, the agent checks
+again for links, because the list is only what the archive claims.
+
+## Why does the agent stage an install and keep one job at a time?
+
+An archive can be gigabytes, and the user must see and confirm what it
+holds before it touches the library.<br>So every part is unpacked into a
+staging folder beside the library, on the same drive, which makes the last
+step a rename and not a copy. Only the confirmed commit puts files into a
+library version, and a failed commit removes the half made version.<br>Staging that a
+crash left behind is deleted when the agent starts, since the archives are
+gone by then and the user starts again.<br>Only one job runs at a time,
+because the space check counts the whole drive and two installs would both
+pass it and then fill the disk together.
+
+## Why does the agent refuse private addresses and links without a size?
+
+The agent downloads a link that a user typed, from a host that sits inside
+the server's own network.<br>Without a check, a link to a private, loopback
+or link-local address would let a user make the agent ask machines the user
+cannot reach, so the agent resolves the name itself and refuses such an
+address, also after a redirect.<br>A download must announce its size, so the
+disk rule (twice the package and 10 GB free) can be applied before one byte is
+written, and the agent stops when more arrives than was announced.<br>A login
+given for one host is never sent on to another host that a redirect names.
+
+## Why does the agent use a Nextcloud login flow and keep the app password in memory?
+
+Some mod links are Nextcloud links that need a login, and the user must not
+type a Nextcloud password into a game server's page.<br>The agent asks
+Nextcloud to open a login (Login Flow v2). The user logs in at their own
+Nextcloud in a new tab, and Nextcloud hands the agent an app password made for
+this one job.<br>The agent keeps it in memory only, never writes or logs it,
+never shows it to the gate, and revokes it as soon as the download ends,
+fails, is cancelled, or waits too long for a choice.<br>The login and polling
+addresses must belong to the same server as the link, so a wrong answer cannot
+send the agent to another host.
+
+## Why does the gate relay an upload in pieces and keep nothing?
+
+A mod archive can be gigabytes, and the reverse proxy in front of the gate
+limits one request to 250 MB.<br>So the browser cuts the file into pieces of
+8 MB and sends them one after the other. The gate passes each piece on to the
+agent at once and writes nothing to its own disk, because the gate runs on a
+small Linux VM and the files belong on the DCS host.<br>Every piece says where
+it starts. When the agent's file is at another length, the agent answers with
+its length and the browser goes on from there, so a lost piece or a dropped
+connection does not restart a big upload.
+
+## Why is 7-Zip shipped with the agent and kept in InstallDir?
+
+The agent unpacks zip, 7z and rar archives, and a Windows host has no tool
+that reads all three.<br>The release zip carries `7z.exe` and `7z.dll` from the
+official 7-Zip release, and `install.ps1` refuses to copy them unless both match
+the SHA-256 values pinned in the script, the same way it treats `nssm.exe`. The
+agent has no fallback download, because the installer of 7-Zip itself needs a
+7-Zip to be opened.<br>The files go to `InstallDir\7zip`, not into a release
+slot, because self-update replaces the slot's contents and would leave the new
+slot without them. The installer sets `SEVEN_ZIP_PATH` to that file, so the
+agent does not guess where it is.<br>An agent that was installed before this
+needs `install.ps1` run once more, the same step as for any other change to the
+service's settings.
+
+## Why can the agent turn mod downloads off?
+
+A mod download streams a zip of one library version from the DCS host
+through the gate to the browser. One mod can be 8 GB, so one download
+takes the host's upload line and the gate's bandwidth for a long time,
+while players are on the server.<br>The owner of the host decides whether
+that is acceptable, not an account on the gate, so the switch is an
+installer setting: `install.ps1 -DisableModDownloads` sets
+`AGENT_MOD_DOWNLOADS=off` on the service, and a re-run keeps it.<br>The
+agent itself refuses the route with a 403, because hiding the buttons on
+the gate would not stop a typed address. It also reports the setting in
+its library answer, so the gate hides the buttons. An agent from before
+downloads sends no such flag, which shows no buttons either.<br>The switch
+covers downloads out of the library only. It is read on each call, not at
+start, so a test can flip it without a second process.
+
+While a download runs, a delete of that version is refused. Files taken
+from under a running zip make it fail half way, and the browser would be
+left with a reset connection after a long wait.
+
+## Why does the agent fetch mod links from the internet?
+
+Mods are big, often several gigabytes. Sending one through the browser and the
+gate uses the admin's own upload line, while a file that already sits in a
+cloud folder needs only its link.<br>So the agent downloads the link on the DCS
+host. It is the first request the agent makes to the internet by itself. Its
+own update still goes through the gate.<br>The risk is that a user makes the
+agent ask for an address the user cannot reach.
+The agent refuses private, loopback and link-local addresses, also after a
+redirect, and a download must announce its size (see
+[Why does the agent refuse private addresses and links without a size?](#why-does-the-agent-refuse-private-addresses-and-links-without-a-size)).
+Only an account with the mod library permission can start one.<br>
+An upload through the gate needs no outbound access. A host owner who blocks
+outbound traffic for the agent loses only the link download, and the upload of
+an archive from the browser still works.

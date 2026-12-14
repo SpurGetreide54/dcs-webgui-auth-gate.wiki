@@ -26,6 +26,90 @@ the service.<br>It generates a fresh token on the next start.<br>Or re-run
 value.<br>Either way, update `MISSION_AGENT_TOKEN` on the auth-gate side
 to match afterward.
 
+## The installer window does not open, or shows "Not installed" for an agent that runs
+
+Double-clicking `Install.cmd` starts the window through a UAC prompt. If
+the prompt is declined, a message says the installer needs administrator
+rights and nothing is changed. Double-click it again and accept.<br>
+Windows may show "Windows protected your PC" for a file from a downloaded
+zip. Choose **More info**, then **Run anyway**, or unblock the zip in its
+properties before unpacking it.<br>
+The window reads the service `DcsWebguiAgent` in `C:\Program
+Files\dcs-webgui-agent`. An agent installed with another `-ServiceName` or
+`-InstallDir` is not found and the window offers a fresh install. Manage
+that agent with `install.ps1` and `uninstall.ps1` and the same flags.<br>
+When a fresh install says the package is missing a file, unpack the whole
+release zip and start the window from that folder.
+
+## The agent log says it is waiting for its bind address
+
+The agent was installed with `-AgentBindAddress`, and that address is not
+on the host yet. The log line reads "Waiting for `<address>` to come up,
+listen failed with EADDRNOTAVAIL".<br>A host whose network interface
+comes up late after a boot, such as a Hyper-V virtual switch, shows this
+for a short while. The agent tries again every 5 seconds and starts
+listening by itself once the address exists. The log then says it is
+listening.<br>The line repeats once a minute. If it never stops, the
+address is wrong or never assigned: check it with
+`Get-NetIPAddress`, then run `install.ps1` again with the right
+`-AgentBindAddress`.<br>Another error at the same step, such as
+`EADDRINUSE`, is not waited on. The agent stops with a log line and the
+service restarts it. Another program holds the port in that case.
+
+## A server on the dashboard shows a grey dot
+
+Grey means the gate does not know the state. The text of the dot says
+why, hover it:
+
+| Text | Cause and fix |
+|---|---|
+| the agent cannot be reached | The gate cannot call the mission agent. See the diagnostics page. |
+| update the agent to see the state | The agent is older than the status feature. Update it. |
+| no webgui_port is set | The server's `autoexec.cfg` has no `webgui_port`. Assign one on `/admin/servers/webgui-ports`. |
+| two running servers match this name | Two `DCS_server.exe` were started with the same `-w` name. Stop the wrong one. |
+| could not list the dcs server processes | The agent could not run PowerShell. Check the agent log. |
+
+A yellow dot means starting, a mission loading, or no mission loaded.
+Orange means the server has not answered its control port for over 10
+minutes, a large mod can take several minutes to load before that. A
+server started without `-w <instance name>` is shown as red "Not
+running", because it cannot be told apart from other servers.
+
+## A mods or restart page says the agent cannot do it
+
+The page names the cause. Fix it on the DCS host:
+
+| Message or sign | Cause and fix |
+|---|---|
+| "The mission agent is too old for mods", "for mod downloads" or "for restarts" | The agent runs a build from before 1.7.0-alpha. Click **Update now** on `/admin/update`, which updates the agent too. |
+| "7-Zip is not installed next to the agent. Run the installer again." | A self-update replaces `agent.exe` only. Open `Install.cmd` from the agent zip of the running version and click **Apply changes**. See [Upgrading](Upgrading-1.6.0-alpha-to-1.7.0-alpha#2-run-the-installer-again-on-the-dcs-host). |
+| No **Download** buttons for a mod | The host owner turned mod downloads off. Tick **Allow mod downloads through the auth gate** in the installer window, or run `install.ps1` with `-DisableModDownloads:$false`. |
+
+## A restart stopped the server and it did not come back
+
+The agent only stops the server process. A scheduled task on the DCS
+host, one per instance, starts it again. A missing or broken task looks
+like a restart that did nothing, or like a server that stays down.<br>
+Read the agent log. The lines start with `restart <instance>:` and tell
+what the agent did, the process it stopped and the result.<br>Then open
+the Task Scheduler on the DCS host. The task of that instance has to
+start `DCS_server.exe` with `-w <instance name>` and has to run when the
+process is gone. Run it by hand once to prove it works.
+
+## A server refuses every mission start with "game already started"
+
+`dcs.log` of the instance shows `server_start failed: game already
+started` after each attempt, and no mission loads, also not after a
+restart from the restart page.<br>The server stopped its simulation
+without loading a next mission. The log shows a `Dispatcher: Stop` with
+no `loadMission` after it. DCS still holds the network session, so it
+refuses every start. The mission list and the settings are not the
+cause.<br>End the `DCS_server.exe` process of that instance, so the
+scheduled task starts a new one. If the old process stays, the task did
+not start a replacement, see the entry above.<br>The times in `dcs.log`
+can be UTC, not local time. Compare the first log line with the creation
+time of the process to know the offset.
+
 ## Login keeps looping back to the login page
 
 `COOKIE_SECURE=true` needs real HTTPS in front of the auth-gate.<br>Without it, the browser never sends the session cookie back.<br>Put a
@@ -104,7 +188,7 @@ sudo systemctl restart dcs-webgui-auth-gate
 ```
 
 If it already switched back, write the other letter into `active-slot`,
-see [If the new version does not start](Upgrading#if-the-new-version-does-not-start).
+see [If the new version does not start](Upgrading-1.5.0-alpha-to-1.6.0-alpha#if-the-new-version-does-not-start).
 
 ## Updates keep restarting into the same slot, or the agent and gate end up on different versions
 
